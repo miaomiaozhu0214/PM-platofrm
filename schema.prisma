@@ -1,0 +1,221 @@
+// This is your Prisma schema file
+// Learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── 用户 ──────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  admin
+  pm
+}
+
+model User {
+  id           String   @id @default(uuid())
+  username     String   @unique @db.VarChar(100)
+  passwordHash String   @map("password_hash")
+  role         UserRole @default(pm)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  productLines UserProductLine[]
+
+  @@map("users")
+}
+
+// ─── 产品线 ────────────────────────────────────────────────────────────────
+
+model ProductLine {
+  id                  String    @id @default(uuid())
+  name                String    @unique @db.VarChar(100)
+  owners              String[]  // 产品负责人姓名列表
+  description         String?   @db.Text
+  currentMergedContent String?  @db.Text // 当前合并后的完整需求文档内容（富文本 HTML）
+  version             Int       @default(0) // 乐观锁版本号
+  isProcessing        Boolean   @default(false) @map("is_processing") // 是否正在 AI 处理
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+  deletedAt           DateTime? @map("deleted_at") // 软删除
+
+  users          UserProductLine[]
+  documents      Document[]
+  features       Feature[]
+  conflictOrders ConflictOrder[]
+
+  @@map("product_lines")
+}
+
+// ─── 用户-产品线关联 ────────────────────────────────────────────────────────
+
+model UserProductLine {
+  userId        String @map("user_id")
+  productLineId String @map("product_line_id")
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productLine ProductLine @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productLineId])
+  @@map("user_product_lines")
+}
+
+// ─── 迭代文档 ──────────────────────────────────────────────────────────────
+
+enum DocumentStatus {
+  processing   // 处理中
+  conflict     // 冲突检测
+  success      // 处理成功
+  failed       // 处理失败
+}
+
+model Document {
+  id            String         @id @default(uuid())
+  productLineId String         @map("product_line_id")
+  projectName   String         @map("project_name") @db.VarChar(200)
+  jiraNumbers   String[]       @map("jira_numbers") // 多个 JIRA 号
+  fileName      String         @map("file_name")
+  fileUrl       String         @map("file_url")    // OSS 存储 URL
+  fileType      String         @map("file_type")   // docx / pdf
+  fileSize      Int            @map("file_size")   // bytes
+  status        DocumentStatus @default(processing)
+  summary       String?        @db.VarChar(500)    // AI 提取摘要 ≤100字
+  parsedContent String?        @db.Text @map("parsed_content")  // AI 解析后的文本内容
+  errorMessage  String?        @map("error_message")
+  retryCount    Int            @default(0) @map("retry_count")
+  queuePosition Int?           @map("queue_position")  // 在产品线队列中的位置（null=当前处理中）
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+
+  productLine   ProductLine    @relation(fields: [productLineId], references: [id])
+  conflictOrder ConflictOrder?
+  aiTasks       AiTask[]
+
+  @@map("documents")
+}
+
+// ─── 全量功能库 ─────────────────────────────────────────────────────────────
+
+enum FeatureType {
+  module  // 模块
+  feature // 功能点
+}
+
+enum FeatureStatus {
+  added
+  modified
+  deleted
+  unchanged
+}
+
+model Feature {
+  id            String        @id @default(uuid())
+  productLineId String        @map("product_line_id")
+  parentId      String?       @map("parent_id")
+  name          String        @db.VarChar(200)
+  description   String?       @db.Text
+  type          FeatureType   @default(feature)
+  status        FeatureStatus @default(added)
+  order         Int           @default(0)
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+
+  productLine ProductLine      @relation(fields: [productLineId], references: [id])
+  parent      Feature?         @relation("FeatureChildren", fields: [parentId], references: [id])
+  children    Feature[]        @relation("FeatureChildren")
+  histories   FeatureHistory[]
+
+  @@map("features")
+}
+
+model FeatureHistory {
+  id          String        @id @default(uuid())
+  featureId   String        @map("feature_id")
+  docId       String        @map("doc_id")
+  docName     String        @map("doc_name")
+  type        FeatureStatus
+  description String        @db.Text
+  date        DateTime      @default(now())
+
+  feature Feature @relation(fields: [featureId], references: [id], onDelete: Cascade)
+
+  @@map("feature_histories")
+}
+
+// ─── 冲突工单 ──────────────────────────────────────────────────────────────
+
+enum ConflictOrderStatus {
+  pending  // 待人工审核
+  resolved // 已解决
+}
+
+model ConflictOrder {
+  id            String              @id @default(uuid())
+  docId         String              @unique @map("doc_id")
+  productLineId String              @map("product_line_id")
+  status        ConflictOrderStatus @default(pending)
+  createdAt     DateTime            @default(now()) @map("created_at")
+  resolvedAt    DateTime?           @map("resolved_at")
+
+  document    Document       @relation(fields: [docId], references: [id])
+  productLine ProductLine    @relation(fields: [productLineId], references: [id])
+  items       ConflictItem[]
+
+  @@map("conflict_orders")
+}
+
+model ConflictItem {
+  id             String  @id @default(uuid())
+  conflictId     String  @map("conflict_id")
+  description    String  @db.Text
+  originalText   String  @db.Text @map("original_text")
+  targetText     String  @db.Text @map("target_text")
+  resolved       Boolean @default(false)
+  resolutionText String? @db.Text @map("resolution_text")
+
+  conflictOrder ConflictOrder @relation(fields: [conflictId], references: [id], onDelete: Cascade)
+
+  @@map("conflict_items")
+}
+
+// ─── AI 任务跟踪（分步调用） ───────────────────────────────────────────────
+
+enum AiTaskType {
+  parse          // Step 1: 文档解析
+  compare        // Step 2: 版本比对与冲突检测
+  merge          // Step 3: 无冲突自动合并
+  extract        // Step 4: 功能库变更提取
+}
+
+enum AiTaskStatus {
+  pending    // 等待执行
+  running    // 执行中
+  success    // 成功
+  failed     // 最终失败（自动重试已耗尽）
+  retrying   // 自动重试中
+}
+
+model AiTask {
+  id            String       @id @default(uuid())
+  docId         String       @map("doc_id")
+  type          AiTaskType
+  status        AiTaskStatus @default(pending)
+  attempt       Int          @default(1)     // 当前第几次尝试（1起）
+  maxAttempts   Int          @default(3)     @map("max_attempts")
+  result        String?      @db.Text        // JSON 成功结果
+  error         String?      @db.Text        // 最后一次错误信息
+  errorHistory  String?      @db.Text        @map("error_history")  // JSON 数组：每次失败的错误
+  resumeContext String?      @db.Text        @map("resume_context") // JSON：手动重试所需上下文（parsedContent/mergedContent等）
+  startedAt     DateTime?    @map("started_at")
+  finishedAt    DateTime?    @map("finished_at")
+  createdAt     DateTime     @default(now()) @map("created_at")
+
+  document Document @relation(fields: [docId], references: [id])
+
+  @@map("ai_tasks")
+}
