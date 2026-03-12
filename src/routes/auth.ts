@@ -39,11 +39,12 @@ router.post('/login', async (req: Request, res: Response) => {
     select: { productLineId: true },
   })
   const productLineIds = productLineLinks.map((l) => l.productLineId)
+  const expiresIn = (process.env.JWT_EXPIRES_IN || '7d') as jwt.SignOptions['expiresIn']
 
   const token = jwt.sign(
     { userId: user.id, role: user.role, productLineIds },
     process.env.JWT_SECRET!,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' },
+    { expiresIn },
   )
 
   res.json({

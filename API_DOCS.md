@@ -18,7 +18,6 @@
    - [迭代文档模块](#64-迭代文档模块)
    - [全量功能库模块](#65-全量功能库模块)
    - [冲突检测模块](#66-冲突检测模块)
-   - [用户管理模块](#67-用户管理模块)
 7. [WebSocket 事件](#7-websocket-事件)
 8. [错误码说明](#8-错误码说明)
 9. [环境配置与启动](#9-环境配置与启动)
@@ -30,18 +29,18 @@
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                    前端 React + TypeScript                        │
-│  仪表盘 │ 产品线 │ 功能库 │ 迭代管理 │ 冲突检测 │ 用户管理(Admin)│
+│     仪表盘 │ 产品线 │ 功能库 │ 迭代管理 │ 冲突检测               │
 └──────────────────────────┬──────────────────────────────────────┘
                            │ HTTP REST + WebSocket
 ┌──────────────────────────▼──────────────────────────────────────┐
 │                   Express 后端服务                                │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌─────────────────┐ │
-│  │ Auth MW  │  │ Role MW  │  │ Helmet   │  │ CORS / RateLmt  │ │
+│  │ Auth MW  │  │ Rate Lmt │  │ Helmet   │  │ CORS            │ │
 │  └──────────┘  └──────────┘  └──────────┘  └─────────────────┘ │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │  Routes                                                   │   │
 │  │  /auth  /dashboard  /product-lines  /documents           │   │
-│  │  /features  /conflicts  /users (Admin Only)              │   │
+│  │  /features  /conflicts                                   │   │
 │  └──────────────────────────────────────────────────────────┘   │
 │  ┌─────────────────────┐  ┌───────────────────────────────────┐ │
 │  │  Socket.IO Server   │  │  BullMQ Worker                    │ │
@@ -68,18 +67,17 @@
 ```
 backend/
 ├── prisma/
-│   ├── schema.prisma          # 数据模型定义（9张表）
+│   ├── schema.prisma          # 数据模型定义（8张表）
 │   └── seed.ts                # 初始化管理员账号与示例数据
 │
 ├── src/
 │   ├── index.ts               # 入口：Express + Socket.IO + Worker 启动
 │   │
 │   ├── types/
-│   │   └── index.ts           # 全局 TypeScript 类型定义（含角色枚举）
+│   │   └── index.ts           # 全局 TypeScript 类型定义
 │   │
 │   ├── middleware/
-│   │   ├── auth.ts            # JWT 认证中间件（Token 校验 + 用户信息注入）
-│   │   └── role.ts            # 角色权限中间件（Admin/PM 鉴权 + 产品线数据过滤）
+│   │   └── auth.ts            # JWT 认证 + 产品线维度权限中间件
 │   │
 │   ├── utils/
 │   │   ├── logger.ts          # Winston 日志
@@ -94,13 +92,12 @@ backend/
 │   │   └── documentProcessor.ts  # BullMQ Worker：文档 AI 处理主流程
 │   │
 │   └── routes/
-│       ├── auth.ts            # 认证相关接口（登录、修改密码、获取当前用户）
-│       ├── dashboard.ts       # 仪表盘统计接口（按角色过滤数据）
-│       ├── productLines.ts    # 产品线 CRUD 接口（PM 仅可见所属产品线）
-│       ├── documents.ts       # 文档上传与管理接口（PM 仅可操作所属产品线文档）
-│       ├── features.ts        # 全量功能库 CRUD 接口（PM 仅可见所属产品线功能）
-│       ├── conflicts.ts       # 冲突工单管理接口（PM 仅可见所属产品线冲突）
-│       └── users.ts           # 用户管理接口（仅 Admin 可访问）
+│       ├── auth.ts            # 认证相关接口
+│       ├── dashboard.ts       # 仪表盘统计接口
+│       ├── productLines.ts    # 产品线 CRUD 接口
+│       ├── documents.ts       # 文档上传与管理接口
+│       ├── features.ts        # 全量功能库 CRUD 接口
+│       └── conflicts.ts       # 冲突工单管理接口
 │
 ├── package.json
 ├── tsconfig.json
@@ -119,11 +116,9 @@ User ────────────── UserProductLine ─────�
  username            productLineId (FK)             name
  passwordHash                                       owners[]
  role (admin/pm)                                   currentMergedContent
- status (active/     assignedAt                     version (乐观锁)
-   disabled)                                        isProcessing
- lastLoginAt                                        deletedAt (软删除)
- createdAt
- updatedAt
+                                                   version (乐观锁)
+                                                   isProcessing
+                                                   deletedAt (软删除)
                               │
                     ┌─────────┼─────────┐
                     ▼         ▼         ▼
@@ -138,30 +133,6 @@ User ────────────── UserProductLine ─────�
 AiTask (记录每步 Kimi 调用)
  id / docId / type (parse/compare/merge/extract)
  status / result / error / startedAt / finishedAt
-```
-
-### 角色权限矩阵
-
-| 功能模块 | 管理员（Admin） | 产品经理（PM） |
-|---------|----------------|---------------|
-| 仪表盘 | 查看所有产品线汇总数据 | 仅查看所属产品线汇总数据 |
-| 产品线管理 | 查看/操作所有产品线 | 仅查看/操作所属产品线 |
-| 全量功能库 | 查看/操作所有产品线功能树 | 仅查看/操作所属产品线功能树 |
-| 迭代管理 | 查看/操作所有产品线文档 | 仅查看/操作所属产品线文档 |
-| 冲突检测 | 查看/操作所有产品线冲突工单 | 仅查看/操作所属产品线冲突工单 |
-| 用户管理 | 完整的用户 CRUD 权限 | **不可见、不可访问** |
-
-### 数据权限过滤规则
-
-```
-请求进入 → Auth 中间件（JWT 校验）→ Role 中间件（角色判断）
-                                         │
-                              ┌──────────┴──────────┐
-                              │ role = admin        │ role = pm
-                              ▼                     ▼
-                        返回所有数据          查询 UserProductLine
-                        不做产品线过滤        获取用户所属 productLineIds
-                                              按 productLineIds 过滤数据
 ```
 
 ### 文档状态流转
@@ -270,28 +241,6 @@ Step 3b（冲突解决后）:
 Authorization: Bearer <token>
 ```
 
-**JWT Payload 结构**:
-```json
-{
-  "userId": "uuid",
-  "role": "admin | pm",
-  "productLineIds": ["uuid1", "uuid2"],
-  "iat": 1710000000,
-  "exp": 1710086400
-}
-```
-
-**权限标注说明**:
-
-| 标注 | 含义 |
-|------|------|
-| 🔓Public | 无需登录即可访问 |
-| 🔒Login | 登录即可访问（Admin 和 PM 均可） |
-| 🔒Admin | 仅管理员可访问，PM 调用返回 403 |
-| 🔒PM+Admin | 登录用户可访问，PM 数据按所属产品线过滤 |
-
-**数据过滤规则**: 标注为 `🔒PM+Admin` 的接口，Admin 返回全量数据，PM 自动按所属产品线过滤（无需前端传递过滤参数，后端从 JWT 中提取 `productLineIds` 进行过滤）。
-
 **通用响应格式**:
 ```json
 {
@@ -311,9 +260,7 @@ Authorization: Bearer <token>
 
 ### 6.1 认证模块
 
-> 负责用户登录鉴权和个人账号设置，不涉及用户管理（用户管理见 [6.7 用户管理模块](#67-用户管理模块)）。
-
-#### POST `/auth/login` — 用户登录 🔓Public
+#### POST `/auth/login` — 用户登录
 
 **Request Body**:
 ```json
@@ -333,59 +280,56 @@ Authorization: Bearer <token>
       "id": "uuid",
       "username": "pm_demo",
       "role": "pm",
-      "status": "active",
       "productLineIds": ["uuid1", "uuid2"]
     }
   }
 }
 ```
 
-**错误 401** — 账号或密码错误:
+---
+
+#### POST `/auth/users` — 管理员创建用户 🔒Admin
+
+**Request Body**:
 ```json
 {
-  "success": false,
-  "error": "用户名或密码错误",
-  "code": "UNAUTHORIZED"
+  "username": "pm_001",
+  "password": "Secure@123",
+  "role": "pm",
+  "productLineIds": ["uuid1"]
 }
 ```
 
-**错误 403** — 账号已禁用:
-```json
-{
-  "success": false,
-  "error": "账号已被禁用，请联系管理员",
-  "code": "ACCOUNT_DISABLED"
-}
-```
+**Response 201**: 返回创建的用户信息（不含密码）
 
 ---
 
-#### GET `/auth/me` — 获取当前登录用户信息 🔒Login
-
-> 前端登录后调用此接口获取最新用户信息（含所属产品线详情）
+#### GET `/auth/users` — 获取用户列表 🔒Admin
 
 **Response 200**:
 ```json
 {
   "success": true,
-  "data": {
-    "id": "uuid",
-    "username": "pm_demo",
-    "role": "pm",
-    "status": "active",
-    "lastLoginAt": "2026-03-06T10:00:00Z",
-    "createdAt": "2026-03-01T00:00:00Z",
-    "productLines": [
-      {
-        "productLineId": "uuid1",
-        "productLineName": "用户中心"
-      },
-      {
-        "productLineId": "uuid2",
-        "productLineName": "支付中心"
-      }
-    ]
-  }
+  "data": [
+    {
+      "id": "uuid",
+      "username": "pm_demo",
+      "role": "pm",
+      "createdAt": "2026-03-01T00:00:00Z",
+      "productLines": [{ "productLineId": "uuid1" }]
+    }
+  ]
+}
+```
+
+---
+
+#### PUT `/auth/users/:userId/product-lines` — 修改用户产品线权限 🔒Admin
+
+**Request Body**:
+```json
+{
+  "productLineIds": ["uuid1", "uuid2"]
 }
 ```
 
@@ -397,36 +341,19 @@ Authorization: Bearer <token>
 ```json
 {
   "oldPassword": "旧密码",
-  "newPassword": "新密码(>=8位，需含大小写字母和数字)"
-}
-```
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "message": "密码修改成功，请重新登录"
-}
-```
-
-**错误 400** — 旧密码错误:
-```json
-{
-  "success": false,
-  "error": "原密码不正确",
-  "code": "VALIDATION_ERROR"
+  "newPassword": "新密码(>=6位)"
 }
 ```
 
 ---
 
+#### DELETE `/auth/users/:userId` — 删除用户 🔒Admin
+
+---
+
 ### 6.2 仪表盘模块
 
-> 所有仪表盘接口均为 `🔒PM+Admin`：Admin 返回全局汇总数据，PM 仅返回所属产品线范围内的汇总数据。
-
-#### GET `/dashboard/stats` — 获取统计卡片数据 🔒PM+Admin
-
-> **权限过滤**: Admin 统计所有产品线数据；PM 仅统计所属产品线数据。
+#### GET `/dashboard/stats` — 获取统计卡片数据
 
 **Response 200**:
 ```json
@@ -443,9 +370,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/dashboard/recent-documents` — 最近上传文档（最多5条） 🔒PM+Admin
-
-> **权限过滤**: Admin 返回所有产品线最近文档；PM 仅返回所属产品线文档。
+#### GET `/dashboard/recent-documents` — 最近上传文档（最多5条）
 
 **Response 200**:
 ```json
@@ -470,9 +395,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/dashboard/pending-conflicts` — 待处理冲突工单列表 🔒PM+Admin
-
-> **权限过滤**: Admin 返回所有产品线待处理冲突；PM 仅返回所属产品线冲突工单。
+#### GET `/dashboard/pending-conflicts` — 待处理冲突工单列表
 
 **Response 200**:
 ```json
@@ -495,11 +418,7 @@ Authorization: Bearer <token>
 
 ### 6.3 产品线模块
 
-> Admin 可查看和操作所有产品线；PM 仅可查看和操作所属产品线。
-
-#### GET `/product-lines` — 获取产品线列表 🔒PM+Admin
-
-> **权限过滤**: Admin 返回所有产品线；PM 仅返回所属产品线列表。
+#### GET `/product-lines` — 获取产品线列表
 
 **Query Params**:
 | 参数 | 类型 | 说明 |
@@ -529,17 +448,13 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/product-lines/:id` — 获取单个产品线详情 🔒PM+Admin
-
-> **权限校验**: PM 仅可访问所属产品线，访问非所属产品线返回 403。
+#### GET `/product-lines/:id` — 获取单个产品线详情
 
 **Response 200**: 包含 `currentMergedContent`（富文本 HTML）字段
 
 ---
 
-#### POST `/product-lines` — 新建产品线 🔒PM+Admin
-
-> Admin 和 PM 均可创建产品线。新建后，PM 需由 Admin 分配该产品线权限才可操作。
+#### POST `/product-lines` — 新建产品线
 
 **Request Body**:
 ```json
@@ -554,9 +469,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### PUT `/product-lines/:id` — 编辑产品线 🔒PM+Admin
-
-> **权限校验**: PM 仅可编辑所属产品线。
+#### PUT `/product-lines/:id` — 编辑产品线
 
 **Request Body** (字段均可选):
 ```json
@@ -569,9 +482,9 @@ Authorization: Bearer <token>
 
 ---
 
-#### PUT `/product-lines/:id/merged-content` — 人工编辑合并文档 🔒PM+Admin
+#### PUT `/product-lines/:id/merged-content` — 人工编辑合并文档
 
-> 不触发 AI 重新分析，仅更新 `currentMergedContent`。PM 仅可编辑所属产品线。
+> 不触发 AI 重新分析，仅更新 `currentMergedContent`
 
 **Request Body**:
 ```json
@@ -582,19 +495,15 @@ Authorization: Bearer <token>
 
 ---
 
-#### DELETE `/product-lines/:id` — 软删除产品线 🔒Admin
+#### DELETE `/product-lines/:id` — 软删除产品线
 
-> 仅 Admin 可删除产品线。二次确认应在前端完成；后端执行软删除（设置 `deletedAt`）。
+> 二次确认应在前端完成；后端执行软删除（设置 `deletedAt`）
 
 ---
 
 ### 6.4 迭代文档模块
 
-> Admin 可查看所有产品线文档；PM 仅可查看和操作所属产品线文档。
-
-#### GET `/documents` — 获取文档列表 🔒PM+Admin
-
-> **权限过滤**: Admin 可查看所有文档；PM 自动过滤仅返回所属产品线文档。若 PM 传入非所属产品线的 `productLineId`，返回空列表。
+#### GET `/documents` — 获取文档列表
 
 **Query Params**:
 | 参数 | 类型 | 说明 |
@@ -635,17 +544,13 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/documents/:id` — 获取文档详情 🔒PM+Admin
-
-> **权限校验**: PM 仅可查看所属产品线文档，访问非所属产品线文档返回 403。
+#### GET `/documents/:id` — 获取文档详情
 
 **Response 200**: 含 `parsedContent`（AI 解析内容）和 `aiTasks`（各步 AI 调用记录）
 
 ---
 
-#### POST `/documents` — 上传需求文档 📎Multipart 🔒PM+Admin
-
-> **权限校验**: PM 仅可向所属产品线上传文档，向非所属产品线上传返回 403。
+#### POST `/documents` — 上传需求文档 📎Multipart
 
 **Content-Type**: `multipart/form-data`
 
@@ -679,25 +584,21 @@ Authorization: Bearer <token>
 
 ---
 
-#### PUT `/documents/:id/retry` — 重试处理失败的文档 📎Multipart（可选） 🔒PM+Admin
+#### PUT `/documents/:id/retry` — 重试处理失败的文档 📎Multipart（可选）
 
-> 仅 `status=failed` 的文档可调用。PM 仅可重试所属产品线文档。可选择重新上传文件，也可沿用原文件（不传 file 字段）。
+> 仅 `status=failed` 的文档可调用。可选择重新上传文件，也可沿用原文件（不传 file 字段）
 
 ---
 
-#### DELETE `/documents/:id` — 删除文档 🔒PM+Admin
+#### DELETE `/documents/:id` — 删除文档
 
-> `status=processing` 时不可删除。PM 仅可删除所属产品线文档。
+> `status=processing` 时不可删除
 
 ---
 
 ### 6.5 全量功能库模块
 
-> Admin 可操作所有产品线功能树；PM 仅可操作所属产品线功能树。
-
-#### GET `/features` — 获取功能树（树形结构） 🔒PM+Admin
-
-> **权限校验**: PM 仅可查询所属产品线的功能树，传入非所属 `productLineId` 返回 403。
+#### GET `/features` — 获取功能树（树形结构）
 
 **Query Params**:
 | 参数 | 类型 | 说明 |
@@ -751,15 +652,11 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/features/:id/history` — 获取功能节点版本变更历史 🔒PM+Admin
-
-> **权限校验**: PM 仅可查看所属产品线功能节点的历史。
+#### GET `/features/:id/history` — 获取功能节点版本变更历史
 
 ---
 
-#### POST `/features` — 手动新增功能节点 🔒PM+Admin
-
-> **权限校验**: PM 仅可向所属产品线添加功能节点。
+#### POST `/features` — 手动新增功能节点
 
 **Request Body**:
 ```json
@@ -774,9 +671,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### PUT `/features/:id` — 手动编辑功能节点 🔒PM+Admin
-
-> **权限校验**: PM 仅可编辑所属产品线的功能节点。
+#### PUT `/features/:id` — 手动编辑功能节点
 
 **Request Body**:
 ```json
@@ -788,19 +683,15 @@ Authorization: Bearer <token>
 
 ---
 
-#### DELETE `/features/:id` — 手动删除功能节点 🔒PM+Admin
+#### DELETE `/features/:id` — 手动删除功能节点
 
-> **权限校验**: PM 仅可删除所属产品线的功能节点。含子节点的父级删除：软删除所有子孙，并在父节点写入删除记录。
+> 含子节点的父级删除：软删除所有子孙，并在父节点写入删除记录
 
 ---
 
 ### 6.6 冲突检测模块
 
-> Admin 可查看所有产品线冲突工单；PM 仅可查看和处理所属产品线冲突工单。
-
-#### GET `/conflicts` — 获取冲突工单列表 🔒PM+Admin
-
-> **权限过滤**: Admin 返回所有冲突工单；PM 自动过滤仅返回所属产品线冲突工单。
+#### GET `/conflicts` — 获取冲突工单列表
 
 **Query Params**:
 | 参数 | 类型 | 说明 |
@@ -834,9 +725,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### GET `/conflicts/:id` — 获取冲突工单详情 🔒PM+Admin
-
-> **权限校验**: PM 仅可查看所属产品线的冲突工单详情，访问非所属返回 403。
+#### GET `/conflicts/:id` — 获取冲突工单详情
 
 **Response 200**:
 ```json
@@ -875,9 +764,7 @@ Authorization: Bearer <token>
 
 ---
 
-#### PUT `/conflicts/:id/items/:itemId/resolve` — 确认解决单条冲突 🔒PM+Admin
-
-> **权限校验**: PM 仅可操作所属产品线的冲突工单。
+#### PUT `/conflicts/:id/items/:itemId/resolve` — 确认解决单条冲突
 
 **Request Body**:
 ```json
@@ -908,292 +795,6 @@ Authorization: Bearer <token>
 }
 ```
 > 此时后端异步触发 Step 3b + Step 4，通过 WebSocket 推送最终完成状态
-
----
-
-### 6.7 用户管理模块
-
-> **整体权限**: 本模块所有接口仅 Admin 可访问，PM 调用任何接口均返回 403。前端对 PM 角色隐藏用户管理导航入口。
-
----
-
-#### GET `/users` — 获取用户列表 🔒Admin
-
-**Query Params**:
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| q | string | 按用户名搜索（可选，模糊匹配）|
-| role | string | 按角色过滤：`admin` \| `pm`（可选）|
-| status | string | 按状态过滤：`active` \| `disabled`（可选）|
-| page | number | 页码，默认1 |
-| pageSize | number | 每页数量，默认20 |
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": {
-    "items": [
-      {
-        "id": "uuid",
-        "username": "pm_demo",
-        "role": "pm",
-        "status": "active",
-        "lastLoginAt": "2026-03-06T10:00:00Z",
-        "createdAt": "2026-03-01T00:00:00Z",
-        "updatedAt": "2026-03-06T10:00:00Z",
-        "productLines": [
-          {
-            "productLineId": "uuid1",
-            "productLineName": "用户中心",
-            "assignedAt": "2026-03-01T00:00:00Z"
-          }
-        ]
-      }
-    ],
-    "total": 15,
-    "page": 1,
-    "pageSize": 20
-  }
-}
-```
-
----
-
-#### GET `/users/:id` — 获取单个用户详情 🔒Admin
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": "uuid",
-    "username": "pm_demo",
-    "role": "pm",
-    "status": "active",
-    "lastLoginAt": "2026-03-06T10:00:00Z",
-    "createdAt": "2026-03-01T00:00:00Z",
-    "updatedAt": "2026-03-06T10:00:00Z",
-    "productLines": [
-      {
-        "productLineId": "uuid1",
-        "productLineName": "用户中心",
-        "assignedAt": "2026-03-01T00:00:00Z"
-      },
-      {
-        "productLineId": "uuid2",
-        "productLineName": "支付中心",
-        "assignedAt": "2026-03-02T00:00:00Z"
-      }
-    ]
-  }
-}
-```
-
----
-
-#### POST `/users` — 创建用户 🔒Admin
-
-**Request Body**:
-```json
-{
-  "username": "pm_001",
-  "password": "Secure@123",
-  "role": "pm",
-  "productLineIds": ["uuid1", "uuid2"]
-}
-```
-
-| 字段 | 类型 | 必填 | 校验规则 |
-|------|------|------|---------|
-| username | string | ✅ | 3~30位，仅字母数字下划线，不可重复 |
-| password | string | ✅ | >=8位，需含大小写字母和数字 |
-| role | string | ✅ | `admin` \| `pm` |
-| productLineIds | string[] | ❌ | role=pm 时建议填写；role=admin 时忽略此字段 |
-
-**Response 201**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": "uuid",
-    "username": "pm_001",
-    "role": "pm",
-    "status": "active",
-    "createdAt": "2026-03-12T10:00:00Z",
-    "productLines": [
-      {
-        "productLineId": "uuid1",
-        "productLineName": "用户中心"
-      }
-    ]
-  }
-}
-```
-
-**错误 409** — 用户名已存在:
-```json
-{
-  "success": false,
-  "error": "用户名 pm_001 已存在",
-  "code": "CONFLICT"
-}
-```
-
----
-
-#### PUT `/users/:id` — 编辑用户信息 🔒Admin
-
-> 可修改用户名和角色。如果角色从 pm 改为 admin，自动清除产品线关联；如果从 admin 改为 pm，需同时传入 `productLineIds`。
-
-**Request Body** (字段均可选):
-```json
-{
-  "username": "pm_001_new",
-  "role": "pm"
-}
-```
-
-**Response 200**: 返回更新后的用户信息（不含密码）
-
-**错误 400** — 不可修改自己的角色:
-```json
-{
-  "success": false,
-  "error": "不能修改自己的角色",
-  "code": "VALIDATION_ERROR"
-}
-```
-
----
-
-#### PUT `/users/:id/product-lines` — 修改用户产品线权限 🔒Admin
-
-> 全量替换：传入的 `productLineIds` 将覆盖该用户现有的所有产品线关联。仅对 role=pm 的用户有效，对 Admin 用户调用返回 400。
-
-**Request Body**:
-```json
-{
-  "productLineIds": ["uuid1", "uuid2", "uuid3"]
-}
-```
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": "uuid",
-    "username": "pm_001",
-    "productLines": [
-      {
-        "productLineId": "uuid1",
-        "productLineName": "用户中心",
-        "assignedAt": "2026-03-12T10:00:00Z"
-      },
-      {
-        "productLineId": "uuid2",
-        "productLineName": "支付中心",
-        "assignedAt": "2026-03-12T10:00:00Z"
-      },
-      {
-        "productLineId": "uuid3",
-        "productLineName": "内容平台",
-        "assignedAt": "2026-03-12T10:00:00Z"
-      }
-    ]
-  }
-}
-```
-
-**错误 400** — 对 Admin 用户操作:
-```json
-{
-  "success": false,
-  "error": "管理员角色无需分配产品线权限",
-  "code": "VALIDATION_ERROR"
-}
-```
-
----
-
-#### PUT `/users/:id/reset-password` — 重置用户密码 🔒Admin
-
-> Admin 重置指定用户密码（无需输入原密码）。重置后通知用户使用新密码登录。
-
-**Request Body**:
-```json
-{
-  "newPassword": "NewSecure@456"
-}
-```
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "message": "密码已重置"
-}
-```
-
----
-
-#### PUT `/users/:id/status` — 启用/禁用用户 🔒Admin
-
-> 禁用用户后，该用户的 JWT Token 立即失效（后端通过 Redis 黑名单实现），已登录的会话将被强制登出。不可禁用自己的账号。
-
-**Request Body**:
-```json
-{
-  "status": "disabled"
-}
-```
-
-**status 枚举**: `active` | `disabled`
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": "uuid",
-    "username": "pm_001",
-    "status": "disabled"
-  }
-}
-```
-
-**错误 400** — 不可禁用自己:
-```json
-{
-  "success": false,
-  "error": "不能禁用自己的账号",
-  "code": "VALIDATION_ERROR"
-}
-```
-
----
-
-#### DELETE `/users/:id` — 删除用户 🔒Admin
-
-> 硬删除用户及其所有产品线关联记录。不可删除自己的账号。删除后该用户的 JWT Token 立即失效。
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "message": "用户已删除"
-}
-```
-
-**错误 400** — 不可删除自己:
-```json
-{
-  "success": false,
-  "error": "不能删除自己的账号",
-  "code": "VALIDATION_ERROR"
-}
-```
 
 ---
 
@@ -1244,11 +845,9 @@ socket.on('documentStatusUpdate', ({ docId, status }) => {
 |-------------|------|------|
 | 400 | `VALIDATION_ERROR` | 请求参数校验失败 |
 | 401 | `UNAUTHORIZED` | 未登录或 Token 失效 |
-| 403 | `FORBIDDEN` | 无权限访问此资源（如 PM 访问非所属产品线数据）|
-| 403 | `ADMIN_ONLY` | 仅管理员可执行此操作（如 PM 访问用户管理模块）|
-| 403 | `ACCOUNT_DISABLED` | 账号已被禁用 |
+| 403 | `FORBIDDEN` | 无权限访问此资源 |
 | 404 | `NOT_FOUND` | 资源不存在 |
-| 409 | `CONFLICT` | 数据冲突（如产品线名称重复、用户名重复）|
+| 409 | `CONFLICT` | 数据冲突（如产品线名称重复）|
 | 409 | `PRODUCT_LINE_BUSY` | 产品线正在处理文档 |
 | 500 | `INTERNAL_ERROR` | 服务器内部错误 |
 
@@ -1314,4 +913,4 @@ docker compose up -d
 
 ---
 
-*文档生成时间：2026-03-12 | 对应 PRD v4.0 | 本版本新增用户管理模块及角色权限体系*
+*文档生成时间：2026-03-12 | 对应 PRD v3.0*

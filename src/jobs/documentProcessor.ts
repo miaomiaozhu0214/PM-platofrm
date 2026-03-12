@@ -91,9 +91,9 @@ export interface DocumentJobData {
 
 const activeWorkers = new Map<string, Worker<DocumentJobData>>()
 
-export function getProductLineQueue(productLineId: string): Queue<DocumentJobData> {
+export function getProductLineQueue(productLineId: string) {
   return new Queue<DocumentJobData>(getProductLineQueueName(productLineId), {
-    connection: redisConnection,
+    connection: redisConnection as any,
     defaultJobOptions: {
       attempts: 1,           // BullMQ 层不重试；步骤级重试在应用层处理
       removeOnComplete: { count: 50 },
@@ -123,7 +123,7 @@ function createProductLineWorker(productLineId: string): Worker<DocumentJobData>
       connection: new IORedis(process.env.REDIS_URL!, {
         maxRetriesPerRequest: null,
         enableReadyCheck: false,
-      }),
+      }) as any,
       concurrency: 1,
     },
   )
@@ -524,9 +524,10 @@ export async function runStep4AndFinalize(
   productLineId: string,
   mergedContent: string,
   coveredFeatures: string[],
+  existingTaskId?: string,
 ): Promise<void> {
-  const extractTask = await createAiTask(docId, AiTaskType.extract)
-  emitProgress(productLineId, docId, AiTaskType.extract, 'started', extractTask.id)
+  const extractTaskId = existingTaskId ?? (await createAiTask(docId, AiTaskType.extract)).id
+  emitProgress(productLineId, docId, AiTaskType.extract, 'started', extractTaskId)
 
   try {
     const existingFeatures = await prisma.feature.findMany({
@@ -536,7 +537,7 @@ export async function runStep4AndFinalize(
     const featureTreeSummary = buildFeatureTreeSummary(existingFeatures)
 
     const extractResult = await runWithRetry(
-      productLineId, docId, AiTaskType.extract, extractTask.id,
+      productLineId, docId, AiTaskType.extract, extractTaskId,
       () => extractFeatureChanges(mergedContent, featureTreeSummary, coveredFeatures),
       (err) => ({
         step:            'extract',
@@ -546,11 +547,11 @@ export async function runStep4AndFinalize(
       }),
     )
 
-    await updateAiTaskSuccess(extractTask.id, {
+    await updateAiTaskSuccess(extractTaskId, {
       changeCount:     extractResult.changes.length,
       coveredFeatures,
     })
-    emitProgress(productLineId, docId, AiTaskType.extract, 'success', extractTask.id, {
+    emitProgress(productLineId, docId, AiTaskType.extract, 'success', extractTaskId, {
       payload: { changeCount: extractResult.changes.length },
     })
 
