@@ -1,0 +1,67 @@
+* {
+  box-sizing: border-box;
+}
+
+.docFormModal {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  column-gap: 12px;
+  border-width: 1px 0px 0px;
+  border-style: solid;
+  border-color: #f1f5f9;
+  background: #f8fafc80;
+  padding-top: 23px;
+  padding-right: 24px;
+  width: 670px;
+  height: 90px;
+
+  .button {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+    background: #ffffff;
+    padding: 10px 20px;
+
+    .text {
+      line-height: 20px;
+      letter-spacing: 0;
+      color: #45556c;
+      font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+      font-size: 14px;
+      font-weight: 500;
+    }
+  }
+
+  .button2 {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-between;
+    border-radius: 14px;
+    box-shadow: 0px 1px 3px 0px #c6d2ff, 0px 1px 2px -1px #c6d2ff;
+    background: #4f39f6;
+    padding: 11px 24px;
+    width: 142px;
+    min-width: 142px;
+    height: 42px;
+
+    .icon {
+      width: 16px;
+      height: 16px;
+      overflow: hidden;
+    }
+
+    .text2 {
+      line-height: 20px;
+      letter-spacing: 0;
+      color: #ffffff;
+      font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+      font-size: 14px;
+      font-weight: 500;
+    }
+  }
+}

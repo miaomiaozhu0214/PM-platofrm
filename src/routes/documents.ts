@@ -1,5 +1,5 @@
 // src/routes/documents.ts
-import { Router, Response } from 'express'
+import { Router, Response , Request} from 'express'
 import multer from 'multer'
 import path from 'path'
 import fs from 'fs'
@@ -10,22 +10,42 @@ import { AuthRequest } from '../types'
 import { NotFoundError, ValidationError, AppError } from '../utils/errors'
 import { enqueueDocumentJob, runStep4AndFinalize } from '../jobs/documentProcessor'
 import { getFileType } from '../utils/documentParser'
-import { DocumentStatus, AiTaskType, AiTaskStatus } from '@prisma/client'
+import { uploadFile } from '../services/kimi.service'
+import { logger } from '../utils/logger'
+import { AiTaskStatus, AiTaskType, DocumentStatus } from '@prisma/client'
 
 const router = Router()
 router.use(authenticate as any)
 
+function extractCompareSummary(result?: string | null) {
+  if (!result) return null
+  try {
+    const parsed = JSON.parse(result)
+    return {
+      compareMode: parsed.compareMode ?? null,
+      confidence: parsed.confidence ?? null,
+      requiresManualReview: Boolean(parsed.requiresManualReview),
+      manualReviewReason: parsed.manualReviewReason ?? null,
+    }
+  } catch {
+    return null
+  }
+}
+
 // ─── Multer 配置（本地临时存储，处理后上传 OSS） ──────────────────────────────
 
+const uploadTempDir = process.env.UPLOAD_TMP_DIR || path.join(process.cwd(), 'tmp', 'plm-uploads')
+fs.mkdirSync(uploadTempDir, { recursive: true })
+
 const upload = multer({
-  dest: '/tmp/plm-uploads/',
+  dest: uploadTempDir,
   limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase()
-    if (ext === '.docx' || ext === '.pdf') {
+    if (ext === '.docx' || ext === '.pdf' || ext === '.md' || ext === '.html' || ext === '.htm') {
       cb(null, true)
     } else {
-      cb(new ValidationError('仅支持 .docx 和 .pdf 格式') as any)
+      cb(new ValidationError('仅支持 .docx、.pdf、.md 和 .html 格式') as any)
     }
   },
 })
@@ -33,11 +53,17 @@ const upload = multer({
 // ─── 模拟 OSS 上传（实际替换为 ali-oss 或 S3） ───────────────────────────────
 
 async function uploadToOss(localPath: string, fileName: string): Promise<string> {
-  // TODO: 替换为真实 OSS 上传逻辑
-  // const client = new OSS({ ... })
-  // const result = await client.put(`docs/${Date.now()}_${fileName}`, localPath)
-  // return result.url
-  return `${process.env.OSS_BASE_URL}/docs/${Date.now()}_${fileName}`
+  // 模拟将文件移动到 public/uploads 目录，以便我们在本地可以访问它来提取高保真 HTML
+  const uploadDir = path.join(process.cwd(), 'public', 'uploads')
+  if (!fs.existsSync(uploadDir)) {
+    fs.mkdirSync(uploadDir, { recursive: true })
+  }
+  const targetName = `${Date.now()}_${fileName}`
+  const targetPath = path.join(uploadDir, targetName)
+  fs.copyFileSync(localPath, targetPath)
+  
+  // 返回相对路径，方便我们之后在 documentProcessor 中使用
+  return `/uploads/${targetName}`
 }
 
 // ─── 获取文档列表 ─────────────────────────────────────────────────────────────
@@ -46,8 +72,8 @@ async function uploadToOss(localPath: string, fileName: string): Promise<string>
  * GET /api/documents?productLineId=xxx&page=1&pageSize=20
  * 获取迭代文档列表（按产品线过滤）
  */
-router.get('/', async (req: AuthRequest, res: Response) => {
-  const { role, productLineIds } = req.user
+router.get('/', async (req: Request, res: Response) => {
+  const { role, productLineIds } = req.user!
   const { productLineId, page = '1', pageSize = '20' } = req.query
 
   const skip = (Number(page) - 1) * Number(pageSize)
@@ -64,29 +90,42 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       orderBy: { createdAt: 'desc' },
       skip,
       take: Number(pageSize),
-      include: { productLine: { select: { name: true } } },
+      include: { 
+        productLine: { select: { name: true } },
+        aiTasks: { orderBy: { createdAt: 'asc' } }
+      },
     }),
   ])
 
   res.json({
     success: true,
     data: {
-      items: docs.map((d) => ({
-        id: d.id,
-        productLineId: d.productLineId,
-        productLineName: d.productLine.name,
-        projectName: d.projectName,
-        jiraNumbers: d.jiraNumbers,
-        fileName: d.fileName,
-        fileUrl: d.fileUrl,
-        fileType: d.fileType,
-        status: d.status,
-        summary: d.summary,
-        errorMessage: d.errorMessage,
-        retryCount: d.retryCount,
-        createdAt: d.createdAt,
-        updatedAt: d.updatedAt,
-      })),
+      items: docs.map((d) => {
+        const latestCompareTask = [...d.aiTasks].reverse().find((t) => t.type === AiTaskType.compare)
+        return {
+          id: d.id,
+          productLineId: d.productLineId,
+          productLineName: d.productLine.name,
+          projectName: d.projectName,
+          jiraNumbers: d.jiraNumbers,
+          fileName: d.fileName,
+          fileUrl: d.fileUrl,
+          fileType: d.fileType,
+          status: d.status,
+          summary: d.summary,
+          errorMessage: d.errorMessage,
+          retryCount: d.retryCount,
+          createdAt: d.createdAt,
+          updatedAt: d.updatedAt,
+          compareSummary: extractCompareSummary(latestCompareTask?.result),
+          aiTasks: d.aiTasks.map(t => ({
+            id: t.id,
+            type: t.type,
+            status: t.status,
+            error: t.error
+          }))
+        }
+      }),
       total,
       page: Number(page),
       pageSize: Number(pageSize),
@@ -98,7 +137,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
  * GET /api/documents/:id
  * 获取单个文档详情（含解析内容）
  */
-router.get('/:id', async (req: AuthRequest, res: Response) => {
+router.get('/:id', async (req: Request, res: Response) => {
   const doc = await prisma.document.findUnique({
     where: { id: req.params.id },
     include: { productLine: { select: { name: true } }, aiTasks: { orderBy: { createdAt: 'asc' } } },
@@ -106,7 +145,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
   if (!doc) throw new NotFoundError('文档')
 
   // 权限校验
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(doc.productLineId)) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
     throw new AppError('无权访问此文档', 403)
   }
 
@@ -119,6 +158,7 @@ const UploadSchema = z.object({
   productLineId: z.string().uuid(),
   projectName: z.string().min(1).max(200),
   jiraNumbers: z.string().optional(), // JSON 数组字符串 or 逗号分隔
+  summary: z.string().optional(),
 })
 
 /**
@@ -128,13 +168,13 @@ const UploadSchema = z.object({
 router.post(
   '/',
   upload.single('file'),
-  async (req: AuthRequest, res: Response) => {
+  async (req: Request, res: Response) => {
     if (!req.file) throw new ValidationError('请上传文件')
 
     const body = UploadSchema.safeParse(req.body)
     if (!body.success) throw new ValidationError(body.error.message)
 
-    const { productLineId, projectName } = body.data
+    const { productLineId, projectName, summary } = body.data
 
     // 解析 JIRA 号
     let jiraNumbers: string[] = []
@@ -147,7 +187,7 @@ router.post(
     }
 
     // 校验产品线权限
-    if (req.user.role !== 'admin' && !req.user.productLineIds.includes(productLineId)) {
+    if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(productLineId)) {
       throw new AppError('无权向此产品线上传文档', 403)
     }
 
@@ -160,33 +200,47 @@ router.post(
     // 读取文件 Buffer
     const filePath = req.file.path
     const fileBuffer = fs.readFileSync(filePath)
-    const fileType = getFileType(req.file.originalname)
+    
+    // 修复中文文件名乱码问题 (Multer 默认使用 latin1 解码 filename)
+    let originalName = req.file.originalname
+    try {
+      originalName = Buffer.from(originalName, 'latin1').toString('utf8')
+    } catch (e) {
+      // 忽略转换错误
+    }
+    
+    const fileType = getFileType(originalName)
 
     // 上传到 OSS
-    const fileUrl = await uploadToOss(filePath, req.file.originalname)
+    const fileUrl = await uploadToOss(filePath, originalName)
+    
+    // 上传到 Kimi Files API
+    const fileId = await uploadFile(fileBuffer, originalName)
 
     // 清理临时文件
     fs.unlinkSync(filePath)
 
-    // 创建文档记录（不锁定产品线，Worker 执行时才锁定）
+    // 创建文档记录
     const doc = await prisma.document.create({
       data: {
         productLineId,
         projectName,
         jiraNumbers,
-        fileName: req.file.originalname,
+        summary,
+        fileName: originalName,
         fileUrl,
+        fileId, // 保存 Kimi file_id
         fileType,
         fileSize: req.file.size,
-        status: DocumentStatus.processing,
+        status: DocumentStatus.waiting, // 初始状态为 waiting
       },
     })
 
-    // 入队：加入该产品线专属队列（串行执行，自动等待前序任务完成）
+    // 入队：加入该产品线专属队列
     await enqueueDocumentJob({
       docId: doc.id,
       productLineId,
-      fileBuffer: fileBuffer as any,
+      fileId, // 传递 fileId
       fileType,
     })
 
@@ -201,6 +255,105 @@ router.post(
   },
 )
 
+/**
+ * PUT /api/documents/:id
+ * 更新文档信息并可选重新上传文件触发重试
+ */
+router.put(
+  '/:id',
+  upload.single('file'),
+  async (req: Request, res: Response) => {
+    const doc = await prisma.document.findUnique({
+      where: { id: req.params.id },
+      include: { productLine: true },
+    })
+    if (!doc) throw new NotFoundError('文档')
+    
+    // Only allow editing in waiting, conflict, failed states as per requirements
+    if (['success', 'processing'].includes(doc.status)) {
+      throw new ValidationError('当前状态的文档无法编辑')
+    }
+
+    if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+      throw new AppError('无权操作此文档', 403)
+    }
+
+    const { projectName, summary } = req.body
+    let jiraNumbers: string[] = []
+    
+    if (req.body.jiraNumbers) {
+      if (Array.isArray(req.body.jiraNumbers)) {
+        jiraNumbers = req.body.jiraNumbers
+      } else {
+        try {
+          jiraNumbers = JSON.parse(req.body.jiraNumbers)
+        } catch {
+          jiraNumbers = req.body.jiraNumbers.split(',').map((s: string) => s.trim()).filter(Boolean)
+        }
+      }
+    }
+
+    let fileType = doc.fileType as 'docx' | 'pdf' | 'md' | 'html'
+    let fileUrl = doc.fileUrl
+    let fileId = doc.fileId
+    let fileName = doc.fileName
+    let fileSize = doc.fileSize
+
+    // If new file is uploaded
+    if (req.file) {
+      const fileBuffer = fs.readFileSync(req.file.path)
+      
+      // 修复中文文件名乱码问题
+      let originalName = req.file.originalname
+      try {
+        originalName = Buffer.from(originalName, 'latin1').toString('utf8')
+      } catch (e) {
+        // ignore
+      }
+      
+      fileName = originalName
+      fileSize = req.file.size
+      fileType = getFileType(originalName)
+      fileUrl = await uploadToOss(req.file.path, originalName)
+      // Upload to Kimi
+      fileId = await uploadFile(fileBuffer, originalName)
+      fs.unlinkSync(req.file.path)
+    }
+
+    if (!fileId) {
+       throw new AppError('文档缺少 fileId，无法重试，请重新上传', 400)
+    }
+
+    // Update document data and reset status to waiting to trigger processing again
+    await prisma.document.update({
+      where: { id: doc.id },
+      data: {
+        projectName: projectName || doc.projectName,
+        jiraNumbers: jiraNumbers.length > 0 ? jiraNumbers : doc.jiraNumbers,
+        summary: summary || doc.summary,
+        fileName,
+        fileSize,
+        fileType,
+        fileUrl,
+        fileId,
+        status: DocumentStatus.waiting,
+        errorMessage: null,
+        retryCount: { increment: 1 },
+      },
+    })
+
+    // Re-enqueue the document for processing
+    await enqueueDocumentJob({
+      docId: doc.id,
+      productLineId: doc.productLineId,
+      fileId,
+      fileType,
+    })
+
+    res.json({ success: true, message: '文档已更新并重新进入比对队列' })
+  },
+)
+
 // ─── 编辑/重试文档（处理失败时） ─────────────────────────────────────────────
 
 /**
@@ -210,38 +363,66 @@ router.post(
 router.put(
   '/:id/retry',
   upload.single('file'),
-  async (req: AuthRequest, res: Response) => {
+  async (req: Request, res: Response) => {
     const doc = await prisma.document.findUnique({
       where: { id: req.params.id },
       include: { productLine: true },
     })
     if (!doc) throw new NotFoundError('文档')
-    if (doc.status !== DocumentStatus.failed) {
+    if (doc.status !== DocumentStatus.failed && doc.status !== DocumentStatus.graph_failed) {
       throw new ValidationError('只有处理失败的文档才能重试')
     }
 
-    if (req.user.role !== 'admin' && !req.user.productLineIds.includes(doc.productLineId)) {
+    if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
       throw new AppError('无权操作此文档', 403)
     }
 
-    let fileBuffer = fs.readFileSync(req.file?.path ?? '')
-    let fileType = doc.fileType as 'docx' | 'pdf'
+    // 检查是否有排在前面的未完成文档
+    const previousPendingDocs = await prisma.document.findFirst({
+      where: {
+        productLineId: doc.productLineId,
+        createdAt: { lt: doc.createdAt },
+        status: { in: [DocumentStatus.waiting, DocumentStatus.processing, DocumentStatus.graph_processing, DocumentStatus.conflict] }
+      }
+    })
+    if (previousPendingDocs) {
+      throw new AppError('存在排在前面的未完成文档，请先处理完之前的文档再重试此文档。', 400)
+    }
+
+    let fileType = doc.fileType as 'docx' | 'pdf' | 'md' | 'html'
     let fileUrl = doc.fileUrl
+    let fileId = doc.fileId // 复用原有 fileId
 
     if (req.file) {
-      fileBuffer = fs.readFileSync(req.file.path)
-      fileType = getFileType(req.file.originalname)
-      fileUrl = await uploadToOss(req.file.path, req.file.originalname)
+      const fileBuffer = fs.readFileSync(req.file.path)
+      
+      // 修复中文文件名乱码问题
+      let originalName = req.file.originalname
+      try {
+        originalName = Buffer.from(originalName, 'latin1').toString('utf8')
+      } catch (e) {
+        // ignore
+      }
+      
+      fileType = getFileType(originalName)
+      fileUrl = await uploadToOss(req.file.path, originalName)
+      // 重新上传到 Kimi
+      fileId = await uploadFile(fileBuffer, originalName)
       fs.unlinkSync(req.file.path)
+    }
+
+    if (!fileId) {
+       throw new AppError('文档缺少 fileId，无法重试，请重新上传', 400)
     }
 
     await prisma.document.update({
       where: { id: doc.id },
       data: {
-        status: DocumentStatus.processing,
+        status: DocumentStatus.waiting, // 重置为 waiting
         errorMessage: null,
         retryCount: { increment: 1 },
         fileUrl,
+        fileId,
         fileType,
       },
     })
@@ -249,7 +430,7 @@ router.put(
     await enqueueDocumentJob({
       docId: doc.id,
       productLineId: doc.productLineId,
-      fileBuffer: fileBuffer as any,
+      fileId,
       fileType,
     })
 
@@ -265,18 +446,18 @@ router.put(
  * 当某个 AI Step 自动重试全部耗尽后，前端展示"手动重试"按钮，
  * 点击后调用此接口，从失败节点（而非从头）继续执行。
  *
- * 支持的 step 值：parse | compare | merge | extract
+ * 支持的 step 值：parse | compare | extract | graph
  *
  * 恢复逻辑：
  *   - parse：需要重新上传文件或使用已有 fileBuffer（从头执行）
  *   - compare/merge/extract：从 AiTask.resumeContext 读取上次存储的中间结果，续跑
  *   - extract 是特例：直接调用 runStep4AndFinalize，传入上次的 mergedContent
  */
-router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) => {
+router.post('/:id/steps/:step/retry', async (req: Request, res: Response) => {
   const { id: docId, step } = req.params
 
   // 校验 step 参数
-  const validSteps: string[] = ['parse', 'compare', 'merge', 'extract']
+  const validSteps: string[] = ['parse', 'compare', 'extract', 'graph']
   if (!validSteps.includes(step)) {
     throw new ValidationError(`step 参数无效，可选值：${validSteps.join('、')}`)
   }
@@ -290,29 +471,40 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
   if (!doc) throw new NotFoundError('文档')
 
   // 权限校验
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(doc.productLineId)) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
     throw new AppError('无权操作此文档', 403)
   }
 
   // 只允许对 failed 文档执行手动重试
-  if (doc.status !== DocumentStatus.failed) {
-    throw new ValidationError('只有处理失败（failed）状态的文档才能手动重试步骤')
+  if (doc.status !== DocumentStatus.failed && doc.status !== DocumentStatus.graph_failed) {
+    throw new ValidationError('只有处理失败（failed 或 graph_failed）状态的文档才能手动重试步骤')
   }
 
-  // 查找该 step 最新的失败 AiTask，读取 resumeContext
+  // 检查是否有排在前面的未完成文档
+  const previousPendingDocs = await prisma.document.findFirst({
+    where: {
+      productLineId: doc.productLineId,
+      createdAt: { lt: doc.createdAt },
+      status: { in: [DocumentStatus.waiting, DocumentStatus.processing, DocumentStatus.graph_processing, DocumentStatus.conflict] }
+    }
+  })
+  if (previousPendingDocs) {
+    throw new AppError('存在排在前面的未完成文档，请先处理完之前的文档再重试此文档。', 400)
+  }
+
+  // 查找该 step 的最新的 AiTask（不再强求它必须是 failed，因为可能因为异常被卡在 running 状态）
   const failedTask = await prisma.aiTask.findFirst({
-    where: { docId, type: stepType, status: AiTaskStatus.failed },
+    where: { docId, type: stepType },
     orderBy: { createdAt: 'desc' },
   })
-  if (!failedTask) {
-    throw new NotFoundError(`未找到 ${step} 步骤的失败记录`)
-  }
-  const resumeCtx = failedTask.resumeContext ? JSON.parse(failedTask.resumeContext) : {}
+  
+  // 如果数据库里根本没有这个任务，我们也可以优雅地处理，而不是直接抛 404
+  const resumeCtx = failedTask?.resumeContext ? JSON.parse(failedTask.resumeContext) : {}
 
-  // 将文档重置为 processing
+  // 将文档重置为 processing 或 graph_processing
   await prisma.document.update({
     where: { id: docId },
-    data: { status: DocumentStatus.processing, errorMessage: null },
+    data: { status: stepType === AiTaskType.graph ? DocumentStatus.graph_processing : DocumentStatus.processing, errorMessage: null },
   })
   // 重新锁定产品线
   await prisma.productLine.update({
@@ -326,18 +518,8 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
   setImmediate(async () => {
     try {
       if (stepType === AiTaskType.extract) {
-        // Step4 专用重试：从 resumeContext 恢复 mergedContent
+        // Step4 专用重试：从产品线当前基线恢复输入
         const mergedContentSource = await (async () => {
-          // 优先从 merge task 的结果读取 mergedContent
-          const mergeTask = await prisma.aiTask.findFirst({
-            where: { docId, type: AiTaskType.merge, status: AiTaskStatus.success },
-            orderBy: { createdAt: 'desc' },
-          })
-          if (mergeTask?.result) {
-            // mergeTask.result 里只保存了 mergedLength，实际 mergedContent 在 productLine
-            // 因此从冲突解决后的合并结果或 productLine 最新版本中读取
-          }
-          // fallback：使用产品线当前合并文档（可能是上一版本，但仍可用）
           const pl = await prisma.productLine.findUnique({ where: { id: doc.productLineId } })
           return pl?.currentMergedContent ?? ''
         })()
@@ -355,42 +537,13 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
           doc.productLineId,
           mergedContentSource,
           coveredFeatures,
-          failedTask.id, // 复用已有 AiTask 记录，保留历史错误信息
+          failedTask?.id, // 复用已有 AiTask 记录，保留历史错误信息
         )
-      } else if (stepType === AiTaskType.merge) {
-        // Step3 重试：从 resumeContext 读取 differences 和 docType
-        // 需要重新执行 mergeDocuments 然后继续 Step4
-        const differences = resumeCtx.differences ?? []
-        const docType = resumeCtx.docType ?? 'partial'
-        const coveredFeatures: string[] = resumeCtx.coveredFeatures ?? []
+            } else if (stepType === AiTaskType.graph) {
         const pl = await prisma.productLine.findUnique({ where: { id: doc.productLineId } })
-        const baselineContent = pl?.currentMergedContent ?? ''
-
-        const { mergeDocuments } = await import('../services/kimi.service')
-        let mergedContent = ''
-        try {
-          const r = await mergeDocuments(baselineContent, differences, docType)
-          mergedContent = r.mergedContent
-          // 更新已有 AiTask 记录为成功
-          await prisma.aiTask.update({
-            where: { id: failedTask.id },
-            data: {
-              status: AiTaskStatus.success,
-              result: JSON.stringify({ mergedLength: mergedContent.length }),
-              finishedAt: new Date(),
-            },
-          })
-          await runStep4AndFinalize(docId, doc.productLineId, mergedContent, coveredFeatures)
-        } catch (err) {
-          await prisma.aiTask.update({
-            where: { id: failedTask.id },
-            data: { status: AiTaskStatus.failed, error: String(err).slice(0, 2000), finishedAt: new Date() },
-          })
-          await prisma.$transaction([
-            prisma.document.update({ where: { id: docId }, data: { status: DocumentStatus.failed, errorMessage: String(err).slice(0, 500) } }),
-            prisma.productLine.update({ where: { id: doc.productLineId }, data: { isProcessing: false } }),
-          ])
-        }
+        const mergedContent = pl?.currentMergedContent ?? ''
+        const { runStep5AndFinalize } = await import('../jobs/documentProcessor')
+        await runStep5AndFinalize(docId, doc.productLineId, mergedContent, failedTask?.id)
       } else {
         // parse 或 compare 失败：需要从头执行整个文档处理流程
         // 将文件重新入队（若是 parse 失败，fileBuffer 在 BullMQ 中仍存在）
@@ -405,12 +558,14 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
         if (existingJob?.data) {
           const { enqueueDocumentJob: enqueue } = await import('../jobs/documentProcessor')
           // 清除旧 job ID，允许重新入队
+          logger.info(`[Retry] 从 Redis 队列恢复文档任务 docId=${docId}`)
           await enqueue({
             ...existingJob.data,
             docId,
           })
         } else {
           // 无法从队列恢复：告知前端需要重新上传文件
+          logger.warn(`[Retry] 无法从 BullMQ 队列找到旧任务 docId=${docId}，无法直接恢复 parse/compare`)
           await prisma.$transaction([
             prisma.document.update({
               where: { id: docId },
@@ -422,10 +577,13 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
       }
     } catch (err) {
       const errMsg = `手动重试 ${step} 失败：${String(err)}`
+      logger.error(`[Retry] ${errMsg}`, err)
       await prisma.$transaction([
         prisma.document.update({ where: { id: docId }, data: { status: DocumentStatus.failed, errorMessage: errMsg.slice(0, 500) } }),
         prisma.productLine.update({ where: { id: doc.productLineId }, data: { isProcessing: false } }),
-      ]).catch(() => {})
+      ]).catch((txErr) => {
+        logger.error(`[Retry] 重试失败后更新状态事务也失败 docId=${docId}`, txErr)
+      })
     }
   })
 })
@@ -435,20 +593,63 @@ router.post('/:id/steps/:step/retry', async (req: AuthRequest, res: Response) =>
 /**
  * DELETE /api/documents/:id
  */
-router.delete('/:id', async (req: AuthRequest, res: Response) => {
+router.delete('/:id', async (req: Request, res: Response) => {
   const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
   if (!doc) throw new NotFoundError('文档')
 
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(doc.productLineId)) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
     throw new AppError('无权删除此文档', 403)
   }
 
-  if (doc.status === DocumentStatus.processing) {
-    throw new ValidationError('处理中的文档无法删除')
+  if (doc.status === DocumentStatus.success) {
+    throw new ValidationError('已合并状态的文档无法删除')
   }
 
-  await prisma.document.delete({ where: { id: req.params.id } })
+  // Transaction to delete AiTasks, ConflictOrders (and their cascaded items), then the document
+  await prisma.$transaction([
+    prisma.aiTask.deleteMany({ where: { docId: req.params.id } }),
+    prisma.conflictOrder.deleteMany({ where: { docId: req.params.id } }),
+    prisma.document.delete({ where: { id: req.params.id } })
+  ])
   res.json({ success: true, message: '文档已删除' })
+})
+
+// ─── 下载文档 ─────────────────────────────────────────────────────────────────
+
+/**
+ * GET /api/documents/:id/download
+ */
+router.get('/:id/download', async (req: Request, res: Response) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
+  if (!doc) throw new NotFoundError('文档')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+    throw new AppError('无权下载此文档', 403)
+  }
+
+  // document.fileUrl in this project is stored as "/uploads/filename.docx"
+  // Need to map this back to physical file path
+  if (!doc.fileUrl) {
+    throw new NotFoundError('未找到文件路径')
+  }
+
+  const path = require('path')
+  const fs = require('fs')
+  
+  // Example: fileUrl = "/uploads/168123456789-test.docx"
+  // Physical path: "public/uploads/168123456789-test.docx"
+  const fileName = doc.fileUrl.split('/').pop()
+  if (!fileName) {
+    throw new NotFoundError('文件路径解析失败')
+  }
+  
+  const physicalPath = path.join(process.cwd(), 'public', 'uploads', fileName)
+  
+  if (!fs.existsSync(physicalPath)) {
+    throw new NotFoundError('服务器上的实体文件已丢失')
+  }
+
+  res.download(physicalPath, doc.fileName)
 })
 
 export default router

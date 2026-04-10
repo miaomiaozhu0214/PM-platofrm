@@ -1,23 +1,40 @@
 // src/routes/conflicts.ts
-import { Router, Response } from 'express'
+import { Router, Response , Request} from 'express'
 import { z } from 'zod'
 import { prisma } from '../utils/prisma'
 import { authenticate } from '../middleware/auth'
 import { AuthRequest } from '../types'
 import { NotFoundError, ValidationError, AppError } from '../utils/errors'
 import { ConflictOrderStatus, DocumentStatus, FeatureStatus } from '@prisma/client'
-import { mergeAfterConflictResolution } from '../services/kimi.service'
 import { runStep4AndFinalize } from '../jobs/documentProcessor'
 import { logger } from '../utils/logger'
 import { io } from '../index'
+import { getRelatedEntities } from '../utils/neo4j'
+import { buildStep4InputFromDiffs, persistManualConflictKnowledge } from '../services/knowledge.service'
 
 const router = Router()
 router.use(authenticate as any)
 
+function extractCompareMeta(result?: string | null) {
+  if (!result) return null
+  try {
+    const parsed = JSON.parse(result)
+    return {
+      compareMode: parsed.compareMode ?? null,
+      confidence: parsed.confidence ?? null,
+      requiresManualReview: Boolean(parsed.requiresManualReview),
+      manualReviewReason: parsed.manualReviewReason ?? null,
+      evidenceSummary: parsed.evidenceSummary ?? null,
+    }
+  } catch {
+    return null
+  }
+}
+
 // ─── 辅助：权限校验 ───────────────────────────────────────────────────────────
 
-function assertAccess(req: AuthRequest, productLineId: string) {
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(productLineId)) {
+function assertAccess(req: Request, productLineId: string) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(productLineId)) {
     throw new AppError('无权访问此工单', 403)
   }
 }
@@ -27,8 +44,8 @@ function assertAccess(req: AuthRequest, productLineId: string) {
 /**
  * GET /api/conflicts?productLineId=xxx&status=pending
  */
-router.get('/', async (req: AuthRequest, res: Response) => {
-  const { role, productLineIds } = req.user
+router.get('/', async (req: Request, res: Response) => {
+  const { role, productLineIds } = req.user!
   const { productLineId, status } = req.query
 
   const where: any = {
@@ -41,7 +58,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     where,
     orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
     include: {
-      document: { select: { fileName: true, projectName: true } },
+      document: { select: { fileName: true, projectName: true, jiraNumbers: true } },
       productLine: { select: { name: true } },
       items: { select: { id: true, resolved: true, description: true } },
     },
@@ -56,6 +73,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
       productLineName: o.productLine.name,
       fileName: o.document.fileName,
       projectName: o.document.projectName,
+      jiraNumbers: o.document.jiraNumbers,
       status: o.status,
       totalCount: o.items.length,
       resolvedCount: o.items.filter((i) => i.resolved).length,
@@ -71,7 +89,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
  * GET /api/conflicts/:id
  * 获取冲突工单详情（含所有冲突条目）
  */
-router.get('/:id', async (req: AuthRequest, res: Response) => {
+router.get('/:id', async (req: Request, res: Response) => {
   const order = await prisma.conflictOrder.findUnique({
     where: { id: req.params.id },
     include: {
@@ -82,6 +100,11 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
   })
   if (!order) throw new NotFoundError('冲突工单')
   assertAccess(req, order.productLineId)
+  const compareTask = await prisma.aiTask.findFirst({
+    where: { docId: order.docId, type: 'compare', status: 'success' },
+    orderBy: { createdAt: 'desc' },
+    select: { result: true },
+  })
 
   res.json({
     success: true,
@@ -93,6 +116,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
       fileName: order.document.fileName,
       projectName: order.document.projectName,
       status: order.status,
+      compareMeta: extractCompareMeta(compareTask?.result),
       items: order.items,
       createdAt: order.createdAt,
       resolvedAt: order.resolvedAt,
@@ -103,14 +127,15 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
 // ─── 解决单条冲突条目 ─────────────────────────────────────────────────────────
 
 const ResolveItemSchema = z.object({
-  resolutionText: z.string().min(1, '请填写处理方案'),
+  resolutionText: z.string().optional(),
+  ignored: z.boolean().optional().default(false),
 })
 
 /**
  * PUT /api/conflicts/:id/items/:itemId/resolve
  * 产品经理确认解决单条冲突
  */
-router.put('/:id/items/:itemId/resolve', async (req: AuthRequest, res: Response) => {
+router.put('/:id/items/:itemId/resolve', async (req: Request, res: Response) => {
   const body = ResolveItemSchema.safeParse(req.body)
   if (!body.success) throw new ValidationError(body.error.message)
 
@@ -128,10 +153,25 @@ router.put('/:id/items/:itemId/resolve', async (req: AuthRequest, res: Response)
   if (!item) throw new NotFoundError('冲突条目')
   if (item.resolved) throw new ValidationError('该条目已解决')
 
+  const { resolutionText, ignored } = body.data
+
+  if (!ignored && !resolutionText) {
+    throw new ValidationError('请填写处理方案')
+  }
+
+  // 如果忽略，我们构造一个包含双方内容的 resolutionText 用于合并，或者直接使用
+  const finalResolutionText = ignored 
+    ? `【保留基线版本】：\n${item.originalText}\n\n【保留新提交版本】：\n${item.targetText}` 
+    : resolutionText
+
   // 更新条目
   await prisma.conflictItem.update({
     where: { id: req.params.itemId },
-    data: { resolved: true, resolutionText: body.data.resolutionText },
+    data: { 
+      resolved: true, 
+      ignored: ignored,
+      resolutionText: finalResolutionText 
+    },
   })
 
   // 检查是否全部解决
@@ -156,7 +196,27 @@ async function triggerPostConflictMerge(
   productLineId: string,
   docId: string,
 ) {
-  // 异步执行，不阻塞请求响应
+  // 先在主线程中执行状态更新和推送（避免异步回调导致前端延迟）
+  await prisma.$transaction([
+    prisma.conflictOrder.update({
+      where: { id: conflictId },
+      data: { status: ConflictOrderStatus.resolved, resolvedAt: new Date() },
+    }),
+    prisma.document.update({
+      where: { id: docId },
+      data: { status: DocumentStatus.processing },
+    }),
+  ])
+
+  // 立即推送 WebSocket 通知前端进入合并中状态
+  io?.to(`productLine:${productLineId}`).emit('documentStatusUpdate', {
+    docId,
+    status: DocumentStatus.processing,
+    conflictId,
+    conflictStatus: ConflictOrderStatus.resolved,
+  })
+
+  // 异步执行后续耗时任务，不阻塞请求响应
   setImmediate(async () => {
     try {
       logger.info(`[Conflict] 开始冲突解决后合并 conflictId=${conflictId}`)
@@ -193,30 +253,47 @@ async function triggerPostConflictMerge(
         resolutionText: i.resolutionText ?? '',
       }))
 
-      // Step 3b: 冲突解决后合并（传入 docType 给 Kimi）
-      const { mergedContent } = await mergeAfterConflictResolution(
-        productLine.currentMergedContent ?? '',
-        resolutions,
+      // ==== 查询 Neo4j 图谱关联实体 ====
+      let relatedEntities: string[] = []
+      if (coveredFeatures && coveredFeatures.length > 0) {
+        try {
+          const queryWords = coveredFeatures
+            .map(f => {
+              const parts = f.split(/[>（）()、，,]/).map(s => s.trim()).filter(Boolean)
+              return parts.length > 0 ? parts[parts.length - 1] : f
+            })
+            .filter(w => w.length > 1 && !['新增', '修改', '删除', '取消'].includes(w))
+          
+          if (queryWords.length > 0) {
+            relatedEntities = await getRelatedEntities(productLineId, queryWords)
+            if (relatedEntities.length > 0) {
+              logger.info(`[Conflict] 冲突后步骤注入图谱知识: 发现 ${relatedEntities.length} 个潜在相关下游节点`)
+            }
+          }
+        } catch (graphErr) {
+          logger.error(`[Conflict] 冲突后图谱查询失败 (可忽略): ${graphErr}`)
+        }
+      }
+
+      const baselineContent = productLine.currentMergedContent ?? ''
+      const manualResolutions = order.items.map((i) => ({
+        description: i.description,
+        resolutionText: i.resolutionText ?? '',
+        ignored: i.ignored,
+      }))
+      const step4Input = buildStep4InputFromDiffs(
+        baselineContent,
         differences,
-        docType,
+        manualResolutions,
       )
+      await persistManualConflictKnowledge({
+        productLineId,
+        docId,
+        conflictItems: manualResolutions,
+      })
+      await runStep4AndFinalize(docId, productLineId, step4Input, coveredFeatures)
 
-      // 先更新冲突工单状态
-      await prisma.$transaction([
-        prisma.conflictOrder.update({
-          where: { id: conflictId },
-          data: { status: ConflictOrderStatus.resolved, resolvedAt: new Date() },
-        }),
-        prisma.document.update({
-          where: { id: docId },
-          data: { status: DocumentStatus.success },
-        }),
-      ])
-
-      // Step 4: 调用统一的功能树更新函数（含解锁产品线 → 自动推进队列）
-      await runStep4AndFinalize(docId, productLineId, mergedContent, coveredFeatures)
-
-      // 推送 WebSocket 通知
+      // 再次推送 WebSocket 通知前端彻底完成
       io?.to(`productLine:${productLineId}`).emit('documentStatusUpdate', {
         docId,
         status: DocumentStatus.success,
@@ -228,6 +305,22 @@ async function triggerPostConflictMerge(
     } catch (err) {
       logger.error(`[Conflict] 冲突解决后合并失败 conflictId=${conflictId}:`, err)
       // 记录错误，但不回滚已解决的条目
+      
+      // 更新文档状态为 fail，让用户可以在前端重试
+      try {
+        await prisma.document.update({
+          where: { id: docId },
+          data: { status: DocumentStatus.failed },
+        })
+        io?.to(`productLine:${productLineId}`).emit('documentStatusUpdate', {
+          docId,
+          status: DocumentStatus.failed,
+          conflictId,
+        })
+      } catch (docErr) {
+        logger.error('[Conflict] 标记文档失败状态出错:', docErr)
+      }
+
       // 需要手动释放产品线锁，否则队列永久阻塞
       try {
         await prisma.productLine.update({

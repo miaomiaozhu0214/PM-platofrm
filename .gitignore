@@ -1,1 +1,12 @@
 node_modules
+.env
+.local/
+.trae/
+.vscode/
+dist/
+logs/
+tmp/
+*.bak
+tsc-errors*.txt
+kimi_api_test_results.json
+real_doc_pipeline_report.json

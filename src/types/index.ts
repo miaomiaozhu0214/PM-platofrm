@@ -149,6 +149,7 @@ export interface FeatureNode {
   order: number
   children: FeatureNode[]
   histories: FeatureHistoryItem[]
+  images?: string[]
 }
 
 export interface FeatureHistoryItem {
@@ -200,10 +201,38 @@ export interface ParseResult {
 }
 
 /** Step 2: 版本比对结果 */
+export interface CompareEvidenceSummary {
+  chunkCount: number
+  matchedFeatureCount: number
+  graphHintCount: number
+  usedFallback: boolean
+}
+
+export interface CompareKnowledgeChunk {
+  id: string
+  logicalChunkKey: string
+  title: string
+  content: string
+  score?: number
+}
+
+export interface CompareMeta {
+  compareMode: 'full_baseline' | 'knowledge_chunks' | 'knowledge_chunks_weak' | 'no_evidence_skip'
+  confidence: 'high' | 'medium' | 'low'
+  requiresManualReview: boolean
+  manualReviewReason?: string
+  evidenceSummary?: CompareEvidenceSummary
+}
+
 export interface CompareResult {
   hasConflict: boolean
   conflicts: ConflictDto[]
   differences: DifferenceDto[]
+  compareMode?: CompareMeta['compareMode']
+  confidence?: CompareMeta['confidence']
+  requiresManualReview?: boolean
+  manualReviewReason?: string
+  evidenceSummary?: CompareEvidenceSummary
 }
 
 export interface ConflictDto {
@@ -222,22 +251,30 @@ export interface DifferenceDto {
   description?: string  // 变更描述
 }
 
-/** Step 3: 合并结果 */
-export interface MergeResult {
-  mergedContent: string // 合并后的完整基线文档 HTML 富文本
-}
-
-/** Step 4: 功能库变更提取结果 */
+/** Step 4: 提取功能变更结果 */
 export interface ExtractResult {
   changes: FeatureChangeDto[]
 }
 
 export interface FeatureChangeDto {
-  path: string[]                     // 功能路径，如 ['用户管理', '账号设置']
-  nodeType: 'module' | 'feature'     // 节点类型（语义判断）
-  type: FeatureStatus                // 变更类型
+  path: string[]
+  nodeType: 'module' | 'feature'
+  type: 'added' | 'modified' | 'deleted' | 'unchanged'
   name: string
-  description: string
+  description?: string
+}
+
+export interface OntologyEntity {
+  name: string;
+  type: string;
+  properties?: Record<string, any>;
+}
+
+export interface OntologyRelation {
+  from: OntologyEntity;
+  to: OntologyEntity;
+  relationType: string;
+  properties?: Record<string, any>;
 }
 
 export type { UserRole, DocumentStatus, FeatureType, FeatureStatus, ConflictOrderStatus, AiTaskType, AiTaskStatus }

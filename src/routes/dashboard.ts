@@ -1,5 +1,5 @@
 // src/routes/dashboard.ts
-import { Router, Response } from 'express'
+import { Router, Response , Request} from 'express'
 import { prisma } from '../utils/prisma'
 import { authenticate } from '../middleware/auth'
 import { AuthRequest } from '../types'
@@ -12,8 +12,8 @@ router.use(authenticate as any)
  * GET /api/dashboard/stats
  * 顶部 4 个统计卡片数据
  */
-router.get('/stats', async (req: AuthRequest, res: Response) => {
-  const { role, productLineIds } = req.user
+router.get('/stats', async (req: Request, res: Response) => {
+  const { role, productLineIds } = req.user!
   const plFilter = role === 'admin' ? {} : { id: { in: productLineIds } }
   const plIdFilter = role === 'admin' ? {} : { productLineId: { in: productLineIds } }
 
@@ -37,8 +37,8 @@ router.get('/stats', async (req: AuthRequest, res: Response) => {
  * GET /api/dashboard/recent-documents
  * 左栏：最近上传文档（最多5条）
  */
-router.get('/recent-documents', async (req: AuthRequest, res: Response) => {
-  const { role, productLineIds } = req.user
+router.get('/recent-documents', async (req: Request, res: Response) => {
+  const { role, productLineIds } = req.user!
   const plIdFilter = role === 'admin' ? {} : { productLineId: { in: productLineIds } }
 
   const docs = await prisma.document.findMany({
@@ -75,8 +75,8 @@ router.get('/recent-documents', async (req: AuthRequest, res: Response) => {
  * GET /api/dashboard/pending-conflicts
  * 右栏：所有待处理冲突工单
  */
-router.get('/pending-conflicts', async (req: AuthRequest, res: Response) => {
-  const { role, productLineIds } = req.user
+router.get('/pending-conflicts', async (req: Request, res: Response) => {
+  const { role, productLineIds } = req.user!
   const plIdFilter = role === 'admin' ? {} : { productLineId: { in: productLineIds } }
 
   const orders = await prisma.conflictOrder.findMany({

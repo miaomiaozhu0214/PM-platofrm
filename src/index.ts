@@ -20,16 +20,19 @@ import documentsRouter from './routes/documents'
 import featuresRouter from './routes/features'
 import conflictsRouter from './routes/conflicts'
 import aiTasksRouter from './routes/aiTasks'
+import usersRouter from './routes/users'
+import qaRouter from './routes/qa'
 
 // ─── Express App ─────────────────────────────────────────────────────────────
 
 const app = express()
 const httpServer = http.createServer(app)
+app.set('trust proxy', 1)
 
 // ─── Socket.IO（WebSocket 实时通知） ─────────────────────────────────────────
 
 export const io = new SocketServer(httpServer, {
-  cors: { origin: process.env.FRONTEND_URL || 'http://localhost:5173', credentials: true },
+  cors: { origin: true, credentials: true },
 })
 
 io.on('connection', (socket) => {
@@ -60,22 +63,60 @@ io.on('connection', (socket) => {
 
 // ─── 中间件 ──────────────────────────────────────────────────────────────────
 
-app.use(helmet())
-app.use(cors({ origin: process.env.FRONTEND_URL || 'http://localhost:5173', credentials: true }))
+// 使用 helmet 时需要放开图片加载的跨域限制（跨端口加载 localhost:3000 的图片在前端 localhost:5173 会被拦截）
+app.use(
+  helmet({
+    crossOriginResourcePolicy: false,
+    crossOriginOpenerPolicy: false,
+  }),
+)
+app.use(cors({ origin: true, credentials: true }))
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true }))
 app.use(morgan('combined', { stream: { write: (msg) => logger.info(msg.trim()) } }))
 
-// 全局限流
-app.use(
-  rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 分钟
-    max: 500,
-    message: { success: false, error: '请求过于频繁，请稍后再试' },
-  }),
-)
+const disableRateLimit = process.env.DISABLE_RATE_LIMIT === 'true'
+const globalLimitMax = Number(process.env.RATE_LIMIT_GLOBAL_MAX || 3000)
+const loginLimitMax = Number(process.env.RATE_LIMIT_LOGIN_MAX || 20)
+const aiLimitMax = Number(process.env.RATE_LIMIT_AI_MAX || 30)
+
+if (!disableRateLimit) {
+  app.use(
+    rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: Number.isFinite(globalLimitMax) && globalLimitMax > 0 ? globalLimitMax : 3000,
+      skip: (req) => req.path === '/health',
+      message: { success: false, error: '请求过于频繁，请稍后再试' },
+    }),
+  )
+  app.use(
+    '/api/auth/login',
+    rateLimit({
+      windowMs: 5 * 60 * 1000,
+      max: Number.isFinite(loginLimitMax) && loginLimitMax > 0 ? loginLimitMax : 20,
+      message: { success: false, error: '登录尝试过于频繁，请稍后再试' },
+    }),
+  )
+  app.use(
+    ['/api/ai-tasks', '/api/documents/:id/retry', '/api/documents/:id/steps/:step/retry'],
+    rateLimit({
+      windowMs: 60 * 1000,
+      max: Number.isFinite(aiLimitMax) && aiLimitMax > 0 ? aiLimitMax : 30,
+      message: { success: false, error: 'AI任务触发过于频繁，请稍后再试' },
+    }),
+  )
+} else {
+  logger.warn('⚠️ 已关闭全局限流（DISABLE_RATE_LIMIT=true）')
+}
 
 // ─── 路由 ────────────────────────────────────────────────────────────────────
+
+// 静态文件服务：对外暴露 public 目录，供前端访问图片等资源
+import path from 'path'
+
+// 由于上面已经配置了全局的 app.use(cors(...))，这里只需要挂载静态路由
+// 给 uploads 增加一个专门的路由前缀，这样前端请求 /uploads/xxx 时会映射到本地 public/uploads 目录
+app.use('/uploads', express.static(path.join(process.cwd(), 'public/uploads')))
 
 app.use('/api/auth', authRouter)
 app.use('/api/dashboard', dashboardRouter)
@@ -84,6 +125,8 @@ app.use('/api/documents', documentsRouter)
 app.use('/api/features', featuresRouter)
 app.use('/api/conflicts', conflictsRouter)
 app.use('/api/ai-tasks', aiTasksRouter)
+app.use('/api/users', usersRouter)
+app.use('/api/qa', qaRouter)
 
 // 健康检查
 app.get('/health', (_req, res) => {
@@ -102,8 +145,8 @@ app.use(errorHandler as any)
 
 const PORT = Number(process.env.PORT) || 3000
 
-httpServer.listen(PORT, () => {
-  logger.info(`🚀 服务已启动：http://localhost:${PORT}`)
+httpServer.listen(PORT, '0.0.0.0', () => {
+  logger.info(`🚀 服务已启动：http://0.0.0.0:${PORT}`)
   logger.info(`📡 WebSocket 已就绪`)
 })
 

@@ -17,13 +17,19 @@ enum UserRole {
   pm
 }
 
+enum UserStatus {
+  active
+  disabled
+}
+
 model User {
-  id           String   @id @default(uuid())
-  username     String   @unique @db.VarChar(100)
-  passwordHash String   @map("password_hash")
-  role         UserRole @default(pm)
-  createdAt    DateTime @default(now()) @map("created_at")
-  updatedAt    DateTime @updatedAt @map("updated_at")
+  id           String     @id @default(uuid())
+  username     String     @unique @db.VarChar(100)
+  passwordHash String     @map("password_hash")
+  role         UserRole   @default(pm)
+  status       UserStatus @default(active)
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
 
   productLines UserProductLine[]
 
@@ -33,21 +39,24 @@ model User {
 // ─── 产品线 ────────────────────────────────────────────────────────────────
 
 model ProductLine {
-  id                  String    @id @default(uuid())
-  name                String    @unique @db.VarChar(100)
-  owners              String[]  // 产品负责人姓名列表
-  description         String?   @db.Text
-  currentMergedContent String?  @db.Text // 当前合并后的完整需求文档内容（富文本 HTML）
-  version             Int       @default(0) // 乐观锁版本号
-  isProcessing        Boolean   @default(false) @map("is_processing") // 是否正在 AI 处理
-  createdAt           DateTime  @default(now()) @map("created_at")
-  updatedAt           DateTime  @updatedAt @map("updated_at")
-  deletedAt           DateTime? @map("deleted_at") // 软删除
+  id                   String    @id @default(uuid())
+  name                 String    @unique @db.VarChar(100)
+  owners               String[]  // 产品负责人姓名列表
+  description          String?   @db.Text
+  currentMergedContent String?   @db.Text // 当前产品线基线文档 HTML，可来自自动合并、人工编辑或知识快照生成
+  version              Int       @default(0) // 基线版本号，每次成功更新基线时递增
+  isProcessing         Boolean   @default(false) @map("is_processing") // 是否存在占用该产品线串行队列的处理中任务
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+  deletedAt            DateTime? @map("deleted_at") // 软删除
 
   users          UserProductLine[]
   documents      Document[]
   features       Feature[]
   conflictOrders ConflictOrder[]
+  knowledgeChunks KnowledgeChunk[]
+  knowledgeFacts  KnowledgeFact[]
+  knowledgeStates CurrentKnowledgeState[]
 
   @@map("product_lines")
 }
@@ -68,10 +77,14 @@ model UserProductLine {
 // ─── 迭代文档 ──────────────────────────────────────────────────────────────
 
 enum DocumentStatus {
-  processing   // 处理中
-  conflict     // 冲突检测
-  success      // 处理成功
-  failed       // 处理失败
+  waiting           // 等待执行（已上传完成，在产品线队列中等待）
+  pending_execution // 兼容历史状态，语义等同等待执行
+  processing        // 正在执行解析、比对、合并或功能提取阶段
+  conflict          // 已检测到冲突，等待人工审核
+  success           // 文档处理与图谱提取均已完成
+  failed            // 非图谱阶段处理失败
+  graph_processing  // Step 5 图谱提取中
+  graph_failed      // 图谱提取失败
 }
 
 model Document {
@@ -80,10 +93,11 @@ model Document {
   projectName   String         @map("project_name") @db.VarChar(200)
   jiraNumbers   String[]       @map("jira_numbers") // 多个 JIRA 号
   fileName      String         @map("file_name")
-  fileUrl       String         @map("file_url")    // OSS 存储 URL
-  fileType      String         @map("file_type")   // docx / pdf
+  fileUrl       String         @map("file_url")    // 文件访问路径，当前实现通常为 /uploads/... 的本地静态路径
+  fileId        String?        @map("file_id")     // Kimi Files API file_id
+  fileType      String         @map("file_type")   // docx / pdf / md / html
   fileSize      Int            @map("file_size")   // bytes
-  status        DocumentStatus @default(processing)
+  status        DocumentStatus @default(waiting)
   summary       String?        @db.VarChar(500)    // AI 提取摘要 ≤100字
   parsedContent String?        @db.Text @map("parsed_content")  // AI 解析后的文本内容
   errorMessage  String?        @map("error_message")
@@ -95,6 +109,8 @@ model Document {
   productLine   ProductLine    @relation(fields: [productLineId], references: [id])
   conflictOrder ConflictOrder?
   aiTasks       AiTask[]
+  knowledgeChunks KnowledgeChunk[]
+  knowledgeFacts  KnowledgeFact[]
 
   @@map("documents")
 }
@@ -176,6 +192,7 @@ model ConflictItem {
   originalText   String  @db.Text @map("original_text")
   targetText     String  @db.Text @map("target_text")
   resolved       Boolean @default(false)
+  ignored        Boolean @default(false)
   resolutionText String? @db.Text @map("resolution_text")
 
   conflictOrder ConflictOrder @relation(fields: [conflictId], references: [id], onDelete: Cascade)
@@ -188,8 +205,10 @@ model ConflictItem {
 enum AiTaskType {
   parse          // Step 1: 文档解析
   compare        // Step 2: 版本比对与冲突检测
+  rewrite        // 兼容历史步骤
   merge          // Step 3: 无冲突自动合并
   extract        // Step 4: 功能库变更提取
+  graph          // Step 5: 图谱提取
 }
 
 enum AiTaskStatus {
@@ -218,4 +237,80 @@ model AiTask {
   document Document @relation(fields: [docId], references: [id])
 
   @@map("ai_tasks")
+}
+
+enum KnowledgeChunkSource {
+  document_step4
+  manual_conflict_resolution
+}
+
+model KnowledgeChunk {
+  id             String               @id @default(uuid())
+  productLineId  String               @map("product_line_id")
+  docId          String               @map("doc_id")
+  logicalChunkKey String              @map("logical_chunk_key")
+  title          String               @db.VarChar(500)
+  content        String               @db.Text
+  source         KnowledgeChunkSource
+  version        Int
+  createdAt      DateTime             @default(now()) @map("created_at")
+
+  productLine ProductLine @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+  document    Document    @relation(fields: [docId], references: [id], onDelete: Cascade)
+  images      KnowledgeChunkImage[]
+  states      CurrentKnowledgeState[]
+  facts       KnowledgeFact[]
+
+  @@index([productLineId, logicalChunkKey, version])
+  @@index([docId])
+  @@map("knowledge_chunks")
+}
+
+model KnowledgeChunkImage {
+  id        String   @id @default(uuid())
+  chunkId   String   @map("chunk_id")
+  imageUrl  String   @map("image_url")
+  imagePath String?  @map("image_path")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  chunk KnowledgeChunk @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+
+  @@index([chunkId])
+  @@map("knowledge_chunk_images")
+}
+
+model CurrentKnowledgeState {
+  id             String   @id @default(uuid())
+  productLineId  String   @map("product_line_id")
+  logicalChunkKey String  @map("logical_chunk_key")
+  chunkId        String   @map("chunk_id")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  productLine ProductLine  @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+  chunk      KnowledgeChunk @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+
+  @@unique([productLineId, logicalChunkKey])
+  @@index([productLineId])
+  @@map("current_knowledge_states")
+}
+
+model KnowledgeFact {
+  id            String   @id @default(uuid())
+  productLineId String   @map("product_line_id")
+  docId         String   @map("doc_id")
+  chunkId       String?  @map("chunk_id")
+  factKey       String   @map("fact_key")
+  subject       String
+  predicate     String
+  object        String   @db.Text
+  source        String
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  productLine ProductLine   @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+  document    Document      @relation(fields: [docId], references: [id], onDelete: Cascade)
+  chunk       KnowledgeChunk? @relation(fields: [chunkId], references: [id], onDelete: SetNull)
+
+  @@index([productLineId, factKey])
+  @@index([docId])
+  @@map("knowledge_facts")
 }

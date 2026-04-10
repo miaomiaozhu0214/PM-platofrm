@@ -12,42 +12,58 @@
  *   resumeContext 结构（按步骤）：
  *     parse:   { fileType }                              → 需要原始文件，不支持手动重试（让用户重新上传）
  *     compare: { parsedContent, coveredFeatures, docType }
- *     merge:   { baselineSnippet, differences, docType }  → baselineSnippet 仅作展示，实际从 DB 取最新基线
  *     extract: { mergedSnippet, coveredFeatures }         → mergedSnippet 仅作展示，实际从 DB 取 mergedContent
  */
 
-import { Router, Response } from 'express'
+import { Router, Response , Request} from 'express'
 import { prisma } from '../utils/prisma'
 import { authenticate } from '../middleware/auth'
 import { AuthRequest } from '../types'
 import { NotFoundError, ValidationError, AppError } from '../utils/errors'
+import { logger } from '../utils/logger'
 import { AiTaskStatus, AiTaskType, DocumentStatus } from '@prisma/client'
 import {
-  compareDocuments,
-  mergeDocuments,
-  mergeAfterConflictResolution,
   extractFeatureChanges,
 } from '../services/kimi.service'
-import { buildFeatureTreeSummary } from '../utils/documentParser'
-import { runStep4AndFinalize } from '../jobs/documentProcessor'
+import { buildCompareTaskResult, executeCompareWithFallback, handleFirstDocument, runStep4AndFinalize, runStep5AndFinalize } from '../jobs/documentProcessor'
 import { io } from '../index'
-import type { ParseResult, DifferenceDto } from '../types'
+import type { ParseResult } from '../types'
+import { buildStep4InputFromDiffs } from '../services/knowledge.service'
 
 const router = Router()
 router.use(authenticate as any)
+
+function getTimeoutPhaseFromError(err: unknown): string {
+  return String(err).match(/\[(before_response|during_response|after_response_parse)\]/)?.[1] ?? 'unknown'
+}
+
+function classifyRootCause(timeoutPhase: string, err: unknown): string {
+  const msg = String(err).toLowerCase()
+  if (msg.includes('[coverage_incomplete]') || msg.includes('覆盖不完整')) return 'coverage_incomplete'
+  if (timeoutPhase === 'before_response') {
+    if (msg.includes('504') || msg.includes('gateway')) return 'gateway_timeout_before_response'
+    return 'request_or_network_failure'
+  }
+  if (timeoutPhase === 'after_response_parse') {
+    if (msg.includes('504')) return 'gateway_timeout_after_response'
+    if (msg.includes('json') || msg.includes('parse')) return 'invalid_or_truncated_output'
+    return 'response_parse_failure'
+  }
+  return 'unknown'
+}
 
 // ─── GET /api/ai-tasks?docId=xxx ──────────────────────────────────────────────
 /**
  * 查询指定文档的所有 AI 步骤状态（供前端初始化进度条 / 断线重连后补状态）
  */
-router.get('/', async (req: AuthRequest, res: Response) => {
+router.get('/', async (req: Request, res: Response) => {
   const { docId } = req.query
   if (!docId || typeof docId !== 'string') throw new ValidationError('缺少 docId 参数')
 
   // 校验文档访问权限
   const doc = await prisma.document.findUnique({ where: { id: docId } })
   if (!doc) throw new NotFoundError('文档')
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(doc.productLineId)) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
     throw new AppError('无权访问此文档', 403)
   }
 
@@ -70,12 +86,12 @@ router.get('/', async (req: AuthRequest, res: Response) => {
   })
 
   // 格式化为前端友好结构
-  const steps = ['parse', 'compare', 'merge', 'extract'] as const
+  const steps = ['parse', 'compare', 'extract', 'graph'] as const
   const stepLabels: Record<string, string> = {
     parse:   '文档解析',
     compare: '版本比对',
-    merge:   '内容合并',
     extract: '功能提取',
+    graph:   '图谱提取',
   }
 
   const formatted = steps.map((step, idx) => {
@@ -104,9 +120,9 @@ router.get('/', async (req: AuthRequest, res: Response) => {
 // ─── POST /api/ai-tasks/:taskId/retry ─────────────────────────────────────────
 /**
  * 手动触发某个失败步骤的重试
- * 只支持 compare / merge / extract 步骤（parse 失败需重新上传文件）
+ * 只支持 compare / extract / graph 步骤（parse 失败需重新上传文件）
  */
-router.post('/:taskId/retry', async (req: AuthRequest, res: Response) => {
+router.post('/:taskId/retry', async (req: Request, res: Response) => {
   const task = await prisma.aiTask.findUnique({
     where:   { id: req.params.taskId },
     include: { document: { select: { productLineId: true, fileType: true, status: true } } },
@@ -119,20 +135,20 @@ router.post('/:taskId/retry', async (req: AuthRequest, res: Response) => {
   if (task.type === AiTaskType.parse) {
     throw new ValidationError('文档解析失败请重新上传文件（使用文档重试接口）')
   }
-  if (task.document.status === DocumentStatus.processing) {
+  if (task.document.status === DocumentStatus.processing || task.document.status === DocumentStatus.graph_processing) {
     throw new ValidationError('文档正在处理中，无法重试')
   }
 
   const { productLineId } = task.document
-  if (req.user.role !== 'admin' && !req.user.productLineIds.includes(productLineId)) {
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(productLineId)) {
     throw new AppError('无权操作', 403)
   }
 
-  // 恢复文档为 processing 状态，锁定产品线
+  // 恢复文档为 processing 或 graph_processing 状态，锁定产品线
   await prisma.$transaction([
     prisma.document.update({
       where: { id: task.docId },
-      data:  { status: DocumentStatus.processing, errorMessage: null },
+      data:  { status: task.type === AiTaskType.graph ? DocumentStatus.graph_processing : DocumentStatus.processing, errorMessage: null },
     }),
     prisma.productLine.update({
       where: { id: productLineId },
@@ -178,11 +194,12 @@ async function executeStepRetry(
     taskId: string,
     opts: { attempt?: number; maxAttempts?: number; error?: string; payload?: Record<string, unknown> } = {},
   ) => {
-    const STEP_META: Record<AiTaskType, { label: string; index: number }> = {
+    const STEP_META: Record<string, { label: string; index: number }> = {
       parse:   { label: '文档解析', index: 1 },
       compare: { label: '版本比对', index: 2 },
-      merge:   { label: '内容合并', index: 3 },
-      extract: { label: '功能提取', index: 4 },
+      merge:   { label: '历史兼容-内容合并', index: 3 },
+      extract: { label: '功能提取', index: 3 },
+      graph:   { label: '图谱提取', index: 4 },
     }
     const data = {
       docId,
@@ -246,19 +263,18 @@ async function executeStepRetry(
 
       const freshPL = await prisma.productLine.findUnique({ where: { id: productLineId } })
       const baselineContent = freshPL?.currentMergedContent ?? ''
-      if (!baselineContent.trim()) throw new Error('产品线暂无基线文档，无法执行比对')
-
-      const compareResult = await compareDocuments(baselineContent, fakeParseResult.content, fakeParseResult)
+      const compareExecution = await executeCompareWithFallback({
+        productLineId,
+        baselineContent,
+        parseResult: fakeParseResult,
+      })
+      const compareResult = compareExecution.compareResult
 
       await prisma.aiTask.update({
         where: { id: failedTaskId },
         data: {
           status:     AiTaskStatus.success,
-          result:     JSON.stringify({
-            hasConflict:   compareResult.hasConflict,
-            conflictCount: compareResult.conflicts.length,
-            diffCount:     compareResult.differences.length,
-          }),
+          result:     JSON.stringify(buildCompareTaskResult(compareResult)),
           finishedAt: new Date(),
         },
       })
@@ -266,6 +282,9 @@ async function executeStepRetry(
         payload: {
           hasConflict:   compareResult.hasConflict,
           conflictCount: compareResult.conflicts.length,
+          compareMode: compareResult.compareMode,
+          confidence: compareResult.confidence,
+          requiresManualReview: compareResult.requiresManualReview ?? false,
         },
       })
 
@@ -293,40 +312,32 @@ async function executeStepRetry(
         return
       }
 
-      // 无冲突 → 继续 merge
-      await retryMergeStep(docId, productLineId, baselineContent, compareResult.differences as DifferenceDto[], fakeParseResult.docType, fakeParseResult.coveredFeatures, emitProgress, markFailed)
+      if (compareResult.compareMode === 'no_evidence_skip') {
+        const docWithFile = await prisma.document.findUnique({
+          where: { id: docId },
+          select: { fileUrl: true },
+        })
+        const learningContent = await handleFirstDocument(fakeParseResult, docWithFile?.fileUrl)
+        await runStep4AndFinalize(docId, productLineId, learningContent, fakeParseResult.coveredFeatures, undefined, learningContent)
+        return
+      }
+
+      const step4Input = buildStep4InputFromDiffs(
+        compareExecution.step4BaselineReference,
+        compareResult.differences,
+      )
+      await runStep4AndFinalize(docId, productLineId, step4Input, fakeParseResult.coveredFeatures, undefined, fakeParseResult.content)
       return
     }
 
-    // ── merge 步骤重试 ──────────────────────────────────────────────────────
-    if (failedStep === AiTaskType.merge) {
-      const taskRecord = await prisma.aiTask.findUnique({
-        where:  { id: failedTaskId },
-        select: { resumeContext: true },
-      })
-      const ctx = taskRecord?.resumeContext ? JSON.parse(taskRecord.resumeContext) : {}
-
-      // 从 DB 取最新基线（比 resumeContext 中的 snippet 更完整）
+    
+    // ── graph 步骤重试 ──────────────────────────────────────────────────────
+    if (failedStep === AiTaskType.graph) {
       const freshPL = await prisma.productLine.findUnique({ where: { id: productLineId } })
-      const baselineContent = freshPL?.currentMergedContent ?? ''
-      if (!baselineContent.trim()) throw new Error('产品线暂无基线文档')
+      const mergedContent = freshPL?.currentMergedContent ?? ''
+      if (!mergedContent) throw new Error('未找到合并后的文档内容')
 
-      const parseTaskRecord = await prisma.aiTask.findFirst({
-        where:   { docId, type: AiTaskType.parse, status: AiTaskStatus.success },
-        orderBy: { createdAt: 'desc' },
-        select:  { result: true },
-      })
-      const parseTaskResult = parseTaskRecord?.result ? JSON.parse(parseTaskRecord.result) : {}
-      const coveredFeatures: string[] = ctx.coveredFeatures ?? parseTaskResult.coveredFeatures ?? []
-
-      await retryMergeStep(
-        docId, productLineId, baselineContent,
-        ctx.differences ?? [],
-        ctx.docType ?? 'partial',
-        coveredFeatures,
-        emitProgress, markFailed,
-        failedTaskId,
-      )
+      await runStep5AndFinalize(docId, productLineId, mergedContent, failedTaskId)
       return
     }
 
@@ -339,9 +350,6 @@ async function executeStepRetry(
       const ctx = taskRecord?.resumeContext ? JSON.parse(taskRecord.resumeContext) : {}
       const coveredFeatures: string[] = ctx.coveredFeatures ?? []
 
-      // mergedContent：优先从 Step3 AiTask 中获取 mergedContent（保存在 result 中），
-      // 如找不到则从 resumeContext 的 mergedSnippet 使用（降级方案）
-      // 实际上 Step3 成功时 mergedContent 已写入产品线 currentMergedContent
       const freshPL = await prisma.productLine.findUnique({ where: { id: productLineId } })
       const mergedContent = freshPL?.currentMergedContent ?? ''
       if (!mergedContent) throw new Error('未找到合并后的文档内容')
@@ -353,74 +361,6 @@ async function executeStepRetry(
   } catch (err) {
     await markFailed(`手动重试失败：${String(err)}`)
     emitProgress(failedStep, 'failed', failedTaskId, { error: String(err).slice(0, 300) })
-  }
-}
-
-// ─── merge 步骤执行（compare 重试后继续 / merge 直接重试共用） ─────────────────
-
-async function retryMergeStep(
-  docId: string,
-  productLineId: string,
-  baselineContent: string,
-  differences: DifferenceDto[],
-  docType: 'full' | 'partial',
-  coveredFeatures: string[],
-  emitProgress: Function,
-  markFailed: Function,
-  existingMergeTaskId?: string,
-) {
-  // 找到或创建 merge AiTask
-  let mergeTaskId = existingMergeTaskId
-  if (!mergeTaskId) {
-    const mergeTask = await prisma.aiTask.create({
-      data: {
-        docId,
-        type:        AiTaskType.merge,
-        status:      AiTaskStatus.running,
-        attempt:     1,
-        maxAttempts: 3,
-        startedAt:   new Date(),
-      },
-    })
-    mergeTaskId = mergeTask.id
-  } else {
-    await prisma.aiTask.update({
-      where: { id: mergeTaskId },
-      data:  { status: AiTaskStatus.running, startedAt: new Date(), finishedAt: null },
-    })
-  }
-
-  emitProgress(AiTaskType.merge, 'started', mergeTaskId)
-
-  try {
-    const mergeResult = await mergeDocuments(baselineContent, differences, docType)
-    const mergedContent = mergeResult.mergedContent
-
-    await prisma.aiTask.update({
-      where: { id: mergeTaskId },
-      data: {
-        status:     AiTaskStatus.success,
-        result:     JSON.stringify({ mergedLength: mergedContent.length }),
-        finishedAt: new Date(),
-      },
-    })
-    emitProgress(AiTaskType.merge, 'success', mergeTaskId, {
-      payload: { mergedLength: mergedContent.length },
-    })
-
-    await runStep4AndFinalize(docId, productLineId, mergedContent, coveredFeatures)
-  } catch (err) {
-    await prisma.aiTask.update({
-      where: { id: mergeTaskId! },
-      data: {
-        status:        AiTaskStatus.failed,
-        error:         String(err).slice(0, 2000),
-        resumeContext: JSON.stringify({ differences, docType, coveredFeatures }),
-        finishedAt:    new Date(),
-      },
-    })
-    emitProgress(AiTaskType.merge, 'failed', mergeTaskId, { error: String(err).slice(0, 300) })
-    await markFailed(`Step3 合并失败：${String(err)}`)
   }
 }
 

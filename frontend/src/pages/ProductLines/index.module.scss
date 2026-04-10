@@ -1,0 +1,845 @@
+* {
+  box-sizing: border-box;
+}
+
+p,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  margin: 0;
+  padding: 0;
+}
+
+.frame {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: #ffffff;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+
+  .layout4 {
+    display: flex;
+    flex-shrink: 0;
+    align-items: flex-start;
+    align-self: stretch;
+    background: #f8fafc;
+    height: 100%;
+    overflow: hidden;
+
+    .icon4 {
+      flex-shrink: 0;
+      align-self: stretch;
+      width: 16px;
+      height: 16px;
+      overflow: hidden;
+    }
+
+    .productLines6 {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      /* Strictly restore Figma padding: 32px 135px 0px */
+      padding: 32px 135px 0px;
+      height: 100%;
+      flex-grow: 1;
+      row-gap: 24px;
+      overflow-y: auto;
+      background-image: linear-gradient(
+        124.28deg,
+        #eef2ff4d 0%,
+        #ffffff 50%,
+        #faf5ff33 100%
+      );
+
+      .icon5 {
+        width: 16px;
+        height: 16px;
+        overflow: hidden;
+      }
+
+      .container8 {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        align-self: stretch;
+        justify-content: space-between;
+        height: 56px;
+
+        .container7 {
+          display: flex;
+          flex-direction: column;
+          flex-shrink: 0;
+          align-items: flex-start;
+          row-gap: 4px;
+
+          .heading12 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: flex-start;
+            align-self: stretch;
+
+            .text6 {
+              flex-grow: 1;
+              line-height: 32px;
+              letter-spacing: -0.6px;
+              color: #0f172b;
+              font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+              font-size: 24px;
+              font-weight: 700;
+            }
+          }
+
+          .paragraph {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            align-self: stretch;
+            padding-bottom: 1px;
+            height: 20px;
+
+            .text7 {
+              line-height: 20px;
+              letter-spacing: 0;
+              color: #62748e;
+              font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+              font-size: 14px;
+            }
+          }
+        }
+
+        .button2 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          justify-content: space-between;
+          border-radius: 10px;
+          box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+          background: #4f39f6;
+          padding: 8px 16px;
+          width: 126px; /* Restored fixed width */
+          min-width: 126px;
+          height: 36px;
+          cursor: pointer;
+
+          .text8 {
+            line-height: 20px;
+            letter-spacing: 0;
+            color: #ffffff;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            font-weight: 500;
+          }
+        }
+      }
+
+      .productLines {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        align-self: stretch;
+        border: 1px solid #f1f5f9;
+        border-radius: 16px;
+        box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+        background: #ffffff;
+        padding: 16px;
+
+        .textInput {
+          display: flex;
+          position: relative;
+          align-items: center;
+          border: 1px solid #e2e8f0;
+          border-radius: 14px;
+          background: #f8fafc;
+          padding: 9px 15px 9px 39px;
+          /* Restored original Figma width logic using width: 100% to fill container */
+          width: 100%;
+          height: 42px;
+          overflow: hidden;
+
+          .text9 {
+            flex-shrink: 0;
+            line-height: 17px;
+            letter-spacing: 0;
+            color: #0f172b;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            
+            &::placeholder {
+              color: #02061880;
+            }
+          }
+
+          .icon6 {
+            position: absolute;
+            top: 12px;
+            left: 11px;
+            flex-shrink: 0;
+            width: 16px;
+            height: 16px;
+            overflow: hidden;
+          }
+        }
+      }
+
+      .gridContainer {
+        display: grid;
+        /* Using 3 columns as implied by the autoWrapper layout in Figma */
+        grid-template-columns: repeat(3, 1fr);
+        gap: 24px; /* Derived from margin-left: 24px and margin-top: 24px */
+        align-self: stretch;
+        padding-bottom: 32px;
+      }
+
+      .productLineCard {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        align-self: stretch;
+        border: 1px solid #0000001a;
+        border-radius: 16px;
+        box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+        background: #ffffff;
+        overflow: hidden;
+        /* margin-bottom: 24px; Removed margin since we use grid gap */
+
+        &:hover {
+          .container9 {
+            opacity: 1 !important;
+          }
+        }
+
+        .productLines2 {
+          display: flex;
+          flex-direction: column;
+          flex-shrink: 0;
+          align-items: flex-start;
+          align-self: stretch;
+          margin-right: 1px;
+          /* Restored exact padding */
+          padding: 24px 24px 0px;
+          height: 148px;
+          row-gap: 16px;
+
+          .container14 {
+            display: flex;
+            flex-direction: column;
+            flex-shrink: 0;
+            align-items: flex-start;
+            align-self: stretch;
+            row-gap: 12px;
+
+            .container12 {
+              display: flex;
+              flex-shrink: 0;
+              align-items: center;
+              align-self: stretch;
+              justify-content: flex-start;
+              /* Restored padding-right if necessary, but flex layout handles it better. 
+                 Original: padding-right: 208px; which seems excessive for dynamic content.
+                 Keeping flex behavior for names. */
+              height: 20px;
+
+              .icon5 {
+                margin-right: 8px; /* Added margin for spacing */
+              }
+
+              .container11 {
+                display: flex;
+                align-items: center;
+                /* justify-content: space-between; Original had fixed width */
+                flex-wrap: wrap;
+
+                .text12 {
+                  display: flex;
+                  align-items: center;
+                  border-radius: 4px;
+                  background: #f1f5f9;
+                  padding: 2px 8px;
+                  margin-right: 4px; /* Spacing between tags */
+
+                  .text11 {
+                    flex-shrink: 0;
+                    line-height: 16px;
+                    letter-spacing: 0;
+                    color: #314158;
+                    font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+                    font-size: 12px;
+                    font-weight: 500;
+                  }
+                }
+              }
+            }
+
+            .container13 {
+              display: flex;
+              flex-shrink: 0;
+              align-items: flex-start;
+              align-self: stretch;
+              /* justify-content: space-between; */
+              /* padding-right: 112px; */
+
+              .icon7 {
+                margin-top: 2px;
+                width: 16px;
+                height: 16px;
+                overflow: hidden;
+                margin-right: 8px; /* Added margin */
+              }
+
+              .paragraph2 {
+                display: flex;
+                align-items: flex-start; /* Changed to top alignment for multi-line text */
+                /* padding-top: 1px; */
+                /* height: 23px; */
+                overflow: hidden;
+
+                .text13 {
+                  line-height: 23px; /* Restored line height */
+                  letter-spacing: 0;
+                  color: #45556c;
+                  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+                  font-size: 14px;
+                  display: -webkit-box;
+                  -webkit-line-clamp: 2;
+                  line-clamp: 2;
+                  -webkit-box-orient: vertical;
+                  overflow: hidden;
+                }
+              }
+            }
+          }
+
+          .container10 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: flex-start;
+            align-self: stretch;
+            justify-content: space-between;
+            height: 28px;
+
+            .heading3 {
+              display: flex;
+              flex-shrink: 0;
+              align-items: center;
+              padding-bottom: 1px;
+              height: 28px;
+
+              .text10 {
+                line-height: 28px;
+                letter-spacing: 0;
+                color: #0f172b;
+                font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+                font-size: 18px;
+                font-weight: 600;
+              }
+            }
+
+            .container9 {
+              display: flex;
+              flex-shrink: 0;
+              align-items: center;
+              column-gap: 8px;
+              /* width: 64px; */
+              opacity: 0;
+              transition: opacity 0.2s ease-in-out;
+
+              .button3 {
+                display: flex;
+                /* flex-direction: column; Remove flex-direction to avoid visual misalignment */
+                flex-shrink: 0;
+                align-items: center;
+                justify-content: center;
+                border-radius: 8px;
+                width: 28px; /* Fixed button size */
+                height: 28px;
+                padding: 0; /* Explicitly set padding to 0 */
+                cursor: pointer;
+                transition: background 0.2s ease-in-out;
+                
+                &:hover { 
+                  /* background: #eef2ff; Removed background on hover */
+                  img {
+                    filter: brightness(0) saturate(100%) invert(26%) sepia(89%) saturate(1933%) hue-rotate(227deg) brightness(101%) contrast(106%);
+                  }
+                }
+
+                img {
+                  display: block; /* Ensure img behaves as a block to avoid baseline issues */
+                  width: 16px;
+                  height: 16px;
+                  transition: filter 0.2s ease-in-out;
+                }
+              }
+
+              .button4 {
+                display: flex;
+                /* flex-direction: column; Remove flex-direction to avoid visual misalignment */
+                flex-shrink: 0;
+                align-items: center;
+                justify-content: center;
+                border-radius: 8px;
+                width: 28px; /* Fixed button size */
+                height: 28px;
+                padding: 0; /* Explicitly set padding to 0 */
+                cursor: pointer;
+                transition: background 0.2s ease-in-out;
+                
+                &:hover { 
+                  /* background: #FEE2E2; Removed background on hover */
+                  img {
+                    filter: invert(38%) sepia(93%) saturate(3045%) hue-rotate(336deg) brightness(96%) contrast(96%);
+                  }
+                }
+
+                img {
+                  display: block; /* Ensure img behaves as a block to avoid baseline issues */
+                  width: 16px;
+                  height: 16px;
+                  transition: filter 0.2s ease-in-out;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  .modalOverlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background: rgba(15, 23, 43, 0.4);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    z-index: 1000;
+
+    .container25 {
+      display: flex;
+      flex-direction: column;
+      flex-grow: 0; /* Changed from 1 */
+      align-items: center;
+      border: 1px solid #f1f5f9;
+      border-radius: 16px;
+      box-shadow: 0px 20px 25px -5px #0000001a, 0px 8px 10px -6px #0000001a;
+      background: #ffffff;
+      padding: 1px 1px 24px 0px;
+      overflow: hidden;
+      width: 512px; /* Approx width based on Figma */
+
+      .modal {
+        display: flex;
+        align-items: center;
+        align-self: stretch;
+        justify-content: space-between;
+        margin-right: -1px;
+        margin-left: -1px;
+        border-width: 0px 0px 1px;
+        border-style: solid;
+        border-color: #f1f5f9;
+        background: #f8fafc80;
+        padding-right: 24px;
+        padding-left: 24px;
+        /* min-width: 510px; */
+        height: 85px;
+
+        .heading2 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          padding-bottom: 1px;
+          height: 28px;
+
+          .text14 {
+            line-height: 28px;
+            letter-spacing: 0;
+            color: #0f172b;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 20px;
+            font-weight: 600;
+          }
+        }
+
+        .button6 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          justify-content: center; /* Center horizontally */
+          border-radius: 26843500px;
+          padding: 0; /* Remove padding to rely on flex centering */
+          height: 36px;
+          width: 36px; /* Explicit width for centering */
+
+          .icon8 {
+            flex-shrink: 0;
+            align-self: stretch;
+            width: 20px;
+            height: 20px;
+            overflow: hidden;
+          }
+        }
+      }
+
+      .productLineForm {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        align-self: stretch;
+        margin: 24px 24px 0px;
+        row-gap: 20px;
+
+        .text15 {
+          line-height: 20px;
+          letter-spacing: 0;
+          color: #314158;
+          font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          font-weight: 500;
+        }
+
+        .textInput2 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          align-self: stretch;
+          border: 1px solid #e2e8f0;
+          border-radius: 14px;
+          background: #f8fafc;
+          padding: 9px 15px;
+          height: 42px;
+          overflow: hidden;
+          font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          color: #0f172b;
+
+          &::placeholder {
+            color: #0f172b80;
+          }
+        }
+
+        .text17 {
+          line-height: 20px;
+          letter-spacing: 0;
+          color: #000000;
+          font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          font-weight: 500;
+
+          .text16 {
+            line-height: 20px;
+            letter-spacing: 0;
+            color: #ff2056;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            font-weight: 500;
+          }
+        }
+
+        .container21 {
+          display: flex;
+          flex-direction: column;
+          flex-shrink: 0;
+          align-items: flex-start;
+          align-self: stretch;
+          row-gap: 6px;
+
+          .label {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            align-self: stretch;
+            /* padding-right: 380px; */
+            padding-bottom: 1px;
+            height: 20px;
+          }
+        }
+
+        .container22 {
+          display: flex;
+          flex-direction: column;
+          flex-shrink: 0;
+          align-items: flex-start;
+          align-self: stretch;
+          row-gap: 6px;
+
+          .label2 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            align-self: stretch;
+            /* padding-right: 408px; */
+            padding-bottom: 1px;
+            height: 20px;
+          }
+        }
+
+        .container23 {
+          display: flex;
+          flex-direction: column;
+          flex-shrink: 0;
+          align-items: flex-start;
+          align-self: stretch;
+          height: 138px;
+          row-gap: 6px;
+
+          .label3 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            align-self: stretch;
+            justify-content: space-between; /* Align count to right */
+            /* padding-right: 353px; */
+            padding-bottom: 1px;
+            height: 20px;
+
+            .text20 {
+              line-height: 20px;
+              letter-spacing: 0;
+              color: #000000;
+              font-size: 14px;
+              display: flex;
+              width: 100%;
+              justify-content: space-between;
+
+              .text19 {
+                line-height: 20px;
+                letter-spacing: 0;
+                color: #90a1b9;
+                font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+                font-size: 14px;
+              }
+            }
+          }
+
+          .textArea {
+            display: flex;
+            flex-shrink: 0;
+            align-items: flex-start;
+            align-self: stretch;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            background: #f8fafc;
+            padding: 11px 15px;
+            height: 106px;
+            overflow: hidden;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            color: #0f172b;
+            resize: none;
+
+            &::placeholder {
+              color: #0f172b80;
+            }
+          }
+        }
+
+        .container24 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: flex-start;
+          align-self: stretch;
+          justify-content: flex-end;
+          column-gap: 12px;
+          border-width: 1px 0px 0px;
+          border-style: solid;
+          border-color: #f1f5f9;
+          padding-top: 15px;
+          height: 57px;
+
+          .button7 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            border-radius: 14px;
+            background: #f1f5f9;
+            padding: 10px 20px;
+
+            .text22 {
+              line-height: 20px;
+              letter-spacing: 0;
+              color: #45556c;
+              font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+              font-size: 14px;
+              font-weight: 500;
+            }
+          }
+
+          .button8 {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            border-radius: 14px;
+            box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+            background: #4f39f6;
+            padding: 10px 20px;
+            
+            .text8 {
+                line-height: 20px;
+                letter-spacing: 0;
+                color: #ffffff;
+                font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+                font-size: 14px;
+                font-weight: 500;
+            }
+          }
+        }
+      }
+    }
+
+    .deleteModalContainer {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      border: 1px solid #f1f5f9;
+      border-radius: 16px;
+      box-shadow: 0px 20px 25px -5px #0000001a, 0px 8px 10px -6px #0000001a;
+      background: #ffffff;
+      padding: 1px 1px 34px 0px;
+      width: 512px;
+      height: 312px;
+      overflow: hidden;
+
+      .modal {
+        display: flex;
+        align-items: center;
+        align-self: stretch;
+        justify-content: space-between;
+        margin-left: -1px;
+        margin-right: -1px;
+        border-width: 0px 0px 1px;
+        border-style: solid;
+        border-color: #f1f5f9;
+        background: #f8fafc80;
+        padding-right: 24px;
+        padding-left: 24px;
+        height: 85px;
+
+        .heading2 {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          padding-bottom: 1px;
+          height: 28px;
+
+          .text {
+            line-height: 28px;
+            letter-spacing: 0;
+            color: #0f172b;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 20px;
+            font-weight: 600;
+          }
+        }
+
+        .button {
+          display: flex;
+          flex-shrink: 0;
+          align-items: center;
+          justify-content: center;
+          border-radius: 26843500px;
+          height: 36px;
+          width: 36px;
+          cursor: pointer;
+
+          .icon {
+            flex-shrink: 0;
+            align-self: stretch;
+            width: 20px;
+            height: 20px;
+            overflow: hidden;
+          }
+        }
+      }
+
+      .text5 {
+        margin: 56px 0px 0px 38px;
+        width: 434px;
+        height: 70px;
+        line-height: 20px;
+        letter-spacing: 0;
+        color: #314158;
+        font-size: 0;
+
+        .text2 {
+          line-height: 20px;
+          letter-spacing: 0;
+          color: #314158;
+          font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+        }
+
+        .text3 {
+          line-height: 20px;
+          letter-spacing: 0;
+          color: #314158;
+          font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 20px;
+        }
+
+        .text4 {
+          line-height: 20px;
+          letter-spacing: 0;
+          color: #314158;
+          font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 20px;
+          font-weight: 700;
+        }
+      }
+
+      .autoWrapper {
+        display: flex;
+        align-items: center;
+        align-self: stretch;
+        justify-content: space-between;
+        margin-top: 25px;
+        padding-right: 32px;
+        padding-left: 330px;
+
+        .button2 {
+          display: flex;
+          align-items: center;
+          border-radius: 14px;
+          background: #f1f5f9;
+          padding: 10px 20px;
+          cursor: pointer;
+
+          .text6 {
+            line-height: 20px;
+            letter-spacing: 0;
+            color: #45556c;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            font-weight: 500;
+          }
+        }
+
+        .button3 {
+          display: flex;
+          align-items: center;
+          border-radius: 14px;
+          box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+          background: #4f39f6;
+          padding: 10px 20px;
+          cursor: pointer;
+
+          .text7 {
+            line-height: 20px;
+            letter-spacing: 0;
+            color: #ffffff;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 14px;
+            font-weight: 500;
+          }
+        }
+      }
+    }
+  }
+}

@@ -50,11 +50,12 @@ export interface ConflictDonePayload {
 
 // ─── Step 元数据（顺序与标签） ────────────────────────────────────────────────
 
-export const STEP_META: Record<AiTaskType, { index: number; label: string }> = {
+export const STEP_META: Record<string, { index: number; label: string }> = {
   [AiTaskType.parse]:   { index: 1, label: '文档解析' },
   [AiTaskType.compare]: { index: 2, label: '版本比对与冲突检测' },
-  [AiTaskType.merge]:   { index: 3, label: '文档合并' },
+  [AiTaskType.merge]:   { index: 3, label: '历史兼容-文档合并' },
   [AiTaskType.extract]: { index: 4, label: '功能库变更提取' },
+  [AiTaskType.graph]:   { index: 5, label: '图谱提取' },
 }
 
 // ─── 发送函数 ─────────────────────────────────────────────────────────────────

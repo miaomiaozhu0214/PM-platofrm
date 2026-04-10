@@ -1,11 +1,12 @@
 // src/middleware/auth.ts
 import { Response, NextFunction } from 'express'
 import jwt from 'jsonwebtoken'
+import { prisma } from '../utils/prisma'
 import { AuthRequest, JwtPayload } from '../types'
 import { UnauthorizedError, ForbiddenError } from '../utils/errors'
-import { UserRole } from '@prisma/client'
+import { UserRole, UserStatus } from '@prisma/client'
 
-export function authenticate(req: AuthRequest, _res: Response, next: NextFunction): void {
+export async function authenticate(req: AuthRequest, _res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return next(new UnauthorizedError('请先登录'))
@@ -15,6 +16,17 @@ export function authenticate(req: AuthRequest, _res: Response, next: NextFunctio
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET!) as JwtPayload
     req.user = payload
+
+    // 检查用户状态
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: { status: true }
+    })
+
+    if (!user || user.status === UserStatus.disabled) {
+      return next(new UnauthorizedError('账号已被禁用或不存在'))
+    }
+
     next()
   } catch {
     next(new UnauthorizedError('Token 已过期或无效，请重新登录'))

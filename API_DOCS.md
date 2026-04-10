@@ -1,6 +1,6 @@
 # 产品线管理平台 — 后端架构与完整 API 文档
 
-> **版本**: v1.0 | **技术栈**: Node.js + TypeScript + Express + Prisma + PostgreSQL + Redis + BullMQ + Socket.IO + Kimi K2.5
+> **版本**: v1.1 | **技术栈**: Node.js + TypeScript + Express + Prisma + PostgreSQL + Redis + BullMQ + Socket.IO + Neo4j + Kimi K2.5
 
 ---
 
@@ -13,11 +13,13 @@
 5. [异步任务队列](#5-异步任务队列)
 6. [API 接口文档](#6-api-接口文档)
    - [认证模块](#61-认证模块)
-   - [仪表盘模块](#62-仪表盘模块)
-   - [产品线模块](#63-产品线模块)
-   - [迭代文档模块](#64-迭代文档模块)
-   - [全量功能库模块](#65-全量功能库模块)
-   - [冲突检测模块](#66-冲突检测模块)
+   - [用户管理模块](#62-用户管理模块)
+   - [仪表盘模块](#63-仪表盘模块)
+   - [产品线模块](#64-产品线模块)
+   - [迭代文档模块](#65-迭代文档模块)
+   - [AI 任务模块](#66-ai-任务模块)
+   - [全量功能库模块](#67-全量功能库模块)
+   - [冲突检测模块](#68-冲突检测模块)
 7. [WebSocket 事件](#7-websocket-事件)
 8. [错误码说明](#8-错误码说明)
 9. [环境配置与启动](#9-环境配置与启动)
@@ -39,12 +41,12 @@
 │  └──────────┘  └──────────┘  └──────────┘  └─────────────────┘ │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │  Routes                                                   │   │
-│  │  /auth  /dashboard  /product-lines  /documents           │   │
-│  │  /features  /conflicts                                   │   │
+│  │  /auth  /users  /dashboard  /product-lines  /documents    │   │
+│  │  /ai-tasks  /features  /conflicts                        │   │
 │  └──────────────────────────────────────────────────────────┘   │
 │  ┌─────────────────────┐  ┌───────────────────────────────────┐ │
 │  │  Socket.IO Server   │  │  BullMQ Worker                    │ │
-│  │  (实时状态推送)      │  │  (文档 AI 处理异步任务)           │ │
+│  │  (实时状态推送)      │  │  (文档 AI + 图谱异步任务)         │ │
 │  └─────────────────────┘  └───────────────────────────────────┘ │
 └──────────┬─────────────────────────┬───────────────────────────┘
            │                         │
@@ -52,12 +54,12 @@
     │ PostgreSQL  │          │  Redis       │
     │ (主数据库)   │          │  (任务队列)   │
     └─────────────┘          └──────────────┘
-                                      │
-                             ┌────────▼────────┐
-                             │  Kimi K2.5 API  │
-                             │ (moonshot.ai)   │
-                             │  分 4 步调用     │
-                             └─────────────────┘
+                                     │
+                            ┌────────▼────────┐
+                            │  Kimi K2.5 API  │
+                            │ (moonshot.ai)   │
+                            │  分 5 步调用     │
+                            └─────────────────┘
 ```
 
 ---
@@ -67,7 +69,7 @@
 ```
 backend/
 ├── prisma/
-│   ├── schema.prisma          # 数据模型定义（8张表）
+│   ├── schema.prisma          # 数据模型定义（含用户、文档、AI 任务、知识状态等核心模型）
 │   └── seed.ts                # 初始化管理员账号与示例数据
 │
 ├── src/
@@ -77,25 +79,27 @@ backend/
 │   │   └── index.ts           # 全局 TypeScript 类型定义
 │   │
 │   ├── middleware/
-│   │   └── auth.ts            # JWT 认证 + 产品线维度权限中间件
+│   │   └── auth.ts            # JWT 认证 + 产品线维度权限中间件 + 状态校验
 │   │
 │   ├── utils/
 │   │   ├── logger.ts          # Winston 日志
 │   │   ├── prisma.ts          # Prisma 单例
 │   │   ├── errors.ts          # 自定义错误类 + 全局错误处理
-│   │   └── documentParser.ts  # docx/pdf 文本提取 + 功能树摘要生成
+│   │   └── documentParser.ts  # 文档解析工具
 │   │
 │   ├── services/
-│   │   └── kimi.service.ts    # Kimi K2.5 分步调用（Step 1~4）
+│   │   └── kimi.service.ts    # Kimi K2.5 分步调用（Step 1~5）+ Files API
 │   │
 │   ├── jobs/
 │   │   └── documentProcessor.ts  # BullMQ Worker：文档 AI 处理主流程
 │   │
 │   └── routes/
 │       ├── auth.ts            # 认证相关接口
+│       ├── users.ts           # 用户管理接口 (CRUD)
 │       ├── dashboard.ts       # 仪表盘统计接口
 │       ├── productLines.ts    # 产品线 CRUD 接口
 │       ├── documents.ts       # 文档上传与管理接口
+│       ├── aiTasks.ts         # AI 任务查询与手动重试接口
 │       ├── features.ts        # 全量功能库 CRUD 接口
 │       └── conflicts.ts       # 冲突工单管理接口
 │
@@ -116,7 +120,7 @@ User ────────────── UserProductLine ─────�
  username            productLineId (FK)             name
  passwordHash                                       owners[]
  role (admin/pm)                                   currentMergedContent
-                                                   version (乐观锁)
+ status (active/disabled)                          version (乐观锁)
                                                    isProcessing
                                                    deletedAt (软删除)
                               │
@@ -125,39 +129,41 @@ User ────────────── UserProductLine ─────�
                 Document   Feature  ConflictOrder
                  id          id         id
                  fileName    name       docId (FK)
-                 status      parentId   status
-                 parsedContent type     items[]
-                 summary     status
-                 aiTasks[]   histories[]
-
-AiTask (记录每步 Kimi 调用)
- id / docId / type (parse/compare/merge/extract)
- status / result / error / startedAt / finishedAt
+                 fileId      parentId   status
+                 status      type     items[]
+                 parsedContent status
+                 summary     histories[]
+                 aiTasks[]
 ```
 
 ### 文档状态流转
 
 ```
-上传文件
+上传文件 (Sync)
     │
     ▼
-[processing] ──→ Kimi Step1(解析) ──→ Step2(比对)
-                                          │
-                          ┌───────────────┴───────────────┐
-                          │ 有冲突                         │ 无冲突
-                          ▼                               ▼
-                    [conflict]                      Step3(合并) → Step4(提取)
-                    等待人工审核                           │
-                          │                               ▼
-                    全部条目确认                       [success]
-                          │
-                          ▼
-                    触发 Step3b → Step4
-                          │
-                          ▼
-                      [success]
+[waiting/pending_execution] ──→ 队列调度 ──→ [processing]
+                                              │
+                                              ▼
+                                    Step1(解析) → Step2(比对)
+                                              │
+                         ┌────────────────────┴────────────────────┐
+                         │ 有冲突                                  │ 无冲突
+                         ▼                                         ▼
+                    [conflict]                               Step3(合并)
+                    等待人工审核                                  │
+                         │                                        ▼
+                         ▼                                   Step4(提取)
+               全部条目确认并继续处理                              │
+                         │                                        ▼
+                         └──────────────→ Step4(提取) → [graph_processing]
+                                                            │
+                                      ┌─────────────────────┴─────────────────────┐
+                                      │ 图谱成功                                   │ 图谱失败
+                                      ▼                                            ▼
+                                  [success]                                   [graph_failed]
 
-处理任何步骤异常 → [failed] → 可手动重试
+解析 / 比对 / 合并 / 提取阶段异常 → [failed] → 可手动重试
 ```
 
 ---
@@ -166,48 +172,7 @@ AiTask (记录每步 Kimi 调用)
 
 > **核心设计原则**：每次 Kimi 调用只做一件事，JSON 格式输出，低温（temperature=0.1），失败记录到 `ai_tasks` 表便于排查。
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                     文档 AI 处理流程                      │
-└─────────────────────────────────────────────────────────┘
-
-┌─── Step 1: 文档解析 ────────────────────────────────────┐
-│ 输入: 从 docx/pdf 提取的原始文本                          │
-│ Prompt 任务: 规整文本结构，提取摘要和章节标题             │
-│ 输出: { content, summary, sections[] }                  │
-│ 超时建议: 60s   最大输入: 60,000 字符                    │
-└─────────────────────────────────────────────────────────┘
-                          │
-                          ▼
-┌─── Step 2: 版本比对与冲突检测 ──────────────────────────┐
-│ 输入: 基线版本 + 目标版本（各限30,000字符）               │
-│ Prompt 任务: 逐章节对比，区分冲突 vs 差异                 │
-│ 输出: { hasConflict, conflicts[], differences[] }       │
-│ 超时建议: 90s                                            │
-└─────────────────────────────────────────────────────────┘
-                          │
-              ┌───────────┴──────────────┐
-              │ hasConflict=false        │ hasConflict=true
-              ▼                         ▼
-┌─── Step 3a: 自动合并 ───┐   ┌── 创建冲突工单 ──────────┐
-│ 输入: 基线 + differences │   │ 写入 conflict_orders +    │
-│ 输出: { mergedContent }  │   │ conflict_items，等待人工  │
-│ 超时建议: 90s            │   │ 审核（Step 3b 在冲突解决  │
-└────────────┬────────────┘   │ 后触发）                  │
-             │                └──────────────────────────┘
-             ▼
-┌─── Step 4: 功能库变更提取 ──────────────────────────────┐
-│ 输入: mergedContent + 当前功能树摘要                      │
-│ Prompt 任务: 对比文档内容与现有功能树，提取增/改/删       │
-│ 输出: { changes[{ path, type, name, description }] }   │
-│ 超时建议: 60s   最大输入: 50,000 字符                    │
-└─────────────────────────────────────────────────────────┘
-
-Step 3b（冲突解决后）:
-  输入: 基线 + resolutions[] + differences[]
-  输出: { mergedContent }
-  然后继续执行 Step 4
-```
+（此章节内容保持不变，详见 v3.0 文档）
 
 ---
 
@@ -217,16 +182,15 @@ Step 3b（冲突解决后）:
 
 | 配置项 | 值 |
 |--------|-----|
-| 队列名 | `document-processing` |
-| 最大并发 | 5 |
-| 最大重试 | 3次（指数退避，初始5秒） |
+| 队列名 | `doc-pl-{productLineId}` (按产品线隔离) |
+| 并发模式 | 串行 (Concurrency=1) |
+| 最大重试 | 3次（应用层指数退避） |
 | Job 超时 | 5分钟 |
-| 每秒限速 | 10个任务 |
 
 **同产品线并发控制**:
-- `ProductLine.isProcessing = true` 锁定产品线
-- 上传接口检查该字段，处理中返回 409
-- 任务完成/失败均释放锁（`isProcessing = false`）
+- 按产品线创建独立队列，保证文档按上传顺序 FIFO 处理。
+- `ProductLine.isProcessing = true` 锁定产品线 UI 交互。
+- 任务完成/失败均释放锁（`isProcessing = false`）。
 
 ---
 
@@ -260,6 +224,13 @@ Authorization: Bearer <token>
 
 ### 6.1 认证模块
 
+**权限模型**:
+- 角色仅包含 `admin`（管理员）和 `pm`（产品经理）
+- 用户管理接口仅 `admin` 可见并可操作
+- `admin` 具有所有功能权限和全量数据权限
+- `pm` 具有除用户管理外的其他功能权限，且仅可访问所属产品线数据
+- **状态控制**: 若用户 `status=disabled`，任何接口调用均返回 401。
+
 #### POST `/auth/login` — 用户登录
 
 **Request Body**:
@@ -286,55 +257,6 @@ Authorization: Bearer <token>
 }
 ```
 
----
-
-#### POST `/auth/users` — 管理员创建用户 🔒Admin
-
-**Request Body**:
-```json
-{
-  "username": "pm_001",
-  "password": "Secure@123",
-  "role": "pm",
-  "productLineIds": ["uuid1"]
-}
-```
-
-**Response 201**: 返回创建的用户信息（不含密码）
-
----
-
-#### GET `/auth/users` — 获取用户列表 🔒Admin
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "id": "uuid",
-      "username": "pm_demo",
-      "role": "pm",
-      "createdAt": "2026-03-01T00:00:00Z",
-      "productLines": [{ "productLineId": "uuid1" }]
-    }
-  ]
-}
-```
-
----
-
-#### PUT `/auth/users/:userId/product-lines` — 修改用户产品线权限 🔒Admin
-
-**Request Body**:
-```json
-{
-  "productLineIds": ["uuid1", "uuid2"]
-}
-```
-
----
-
 #### PUT `/auth/password` — 修改当前用户密码 🔒Login
 
 **Request Body**:
@@ -347,170 +269,197 @@ Authorization: Bearer <token>
 
 ---
 
-#### DELETE `/auth/users/:userId` — 删除用户 🔒Admin
+### 6.2 用户管理模块 🔒Admin (New)
 
----
+> 仅管理员可访问。
 
-### 6.2 仪表盘模块
+#### GET `/users` — 获取用户列表
 
-#### GET `/dashboard/stats` — 获取统计卡片数据
+**Query Params**:
+- `page`: 页码 (默认1)
+- `pageSize`: 每页数量 (默认20)
+- `keyword`: 按用户名搜索 (可选)
 
 **Response 200**:
 ```json
 {
   "success": true,
   "data": {
-    "productLineCount": 5,
-    "documentCount": 38,
-    "featureNodeCount": 256,
-    "pendingConflictCount": 3
+    "items": [
+      {
+        "id": "uuid",
+        "username": "pm_001",
+        "role": "pm",
+        "status": "active",
+        "productLineIds": ["uuid1"],
+        "createdAt": "...",
+        "updatedAt": "..."
+      }
+    ],
+    "total": 10,
+    "page": 1,
+    "pageSize": 20
   }
 }
 ```
 
----
-
-#### GET `/dashboard/recent-documents` — 最近上传文档（最多5条）
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "id": "uuid",
-      "fileName": "需求文档_v2.docx",
-      "projectName": "登录流程优化",
-      "jiraNumbers": ["PLM-123"],
-      "status": "processing",
-      "productLineId": "uuid",
-      "productLineName": "用户中心",
-      "updatedAt": "2026-03-06T10:00:00Z"
-    }
-  ]
-}
-```
-
-**status 枚举**: `processing` | `conflict` | `success` | `failed`
-
----
-
-#### GET `/dashboard/pending-conflicts` — 待处理冲突工单列表
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "id": "uuid",
-      "docId": "uuid",
-      "fileName": "需求文档_v2.docx",
-      "productLineName": "用户中心",
-      "unresolvedCount": 3,
-      "firstConflictDesc": "登录失败次数限制规则与旧版本冲突"
-    }
-  ]
-}
-```
-
----
-
-### 6.3 产品线模块
-
-#### GET `/product-lines` — 获取产品线列表
-
-**Query Params**:
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| q | string | 按名称或负责人搜索（可选）|
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "id": "uuid",
-      "name": "用户中心",
-      "owners": ["张三", "李四"],
-      "description": "负责用户账号、权限管理...",
-      "isProcessing": false,
-      "version": 7,
-      "documentCount": 12,
-      "featureCount": 85,
-      "createdAt": "2026-01-01T00:00:00Z",
-      "updatedAt": "2026-03-06T10:00:00Z"
-    }
-  ]
-}
-```
-
----
-
-#### GET `/product-lines/:id` — 获取单个产品线详情
-
-**Response 200**: 包含 `currentMergedContent`（富文本 HTML）字段
-
----
-
-#### POST `/product-lines` — 新建产品线
+#### POST `/users` — 创建新用户
 
 **Request Body**:
 ```json
 {
-  "name": "支付中心",
-  "owners": ["王五"],
-  "description": "负责支付流程..."
+  "username": "new_user",
+  "password": "InitialPassword123",
+  "role": "pm",
+  "productLineIds": ["uuid1"] // 仅 pm 角色需要
 }
 ```
 
-**Response 201**: 返回创建的产品线数据
+**Response 201**: 返回创建的用户对象。
 
----
+#### PUT `/users/:id` — 编辑用户
 
-#### PUT `/product-lines/:id` — 编辑产品线
-
-**Request Body** (字段均可选):
+**Request Body** (字段可选):
 ```json
 {
-  "name": "支付中心 2.0",
-  "owners": ["王五", "赵六"],
-  "description": "更新描述..."
+  "username": "updated_name",
+  "role": "admin", // 若改为 admin，productLineIds 将被清空
+  "password": "NewPassword", // 仅需重置密码时传
+  "productLineIds": []
+}
+```
+
+#### PUT `/users/:id/status` — 启用/禁用用户
+
+**Request Body**:
+```json
+{
+  "status": "disabled" // or "active"
+}
+```
+
+**Response 200**:
+```json
+{
+  "success": true,
+  "message": "用户已禁用",
+  "data": { "status": "disabled" }
 }
 ```
 
 ---
+
+### 6.3 仪表盘模块
+
+#### GET `/dashboard/stats` — 获取统计卡片数据
+#### GET `/dashboard/recent-documents` — 最近上传文档
+#### GET `/dashboard/pending-conflicts` — 待处理冲突工单列表
+
+（详情同 v1.0）
+
+---
+
+### 6.4 产品线模块
+
+#### GET `/product-lines` — 获取产品线列表
+ 
+**Query Params**:
+- `q`: 按产品线名称或负责人搜索（可选）
+
+**Response 200**:
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "uuid",
+      "name": "支付产品线",
+      "owners": ["张三", "李四"],
+      "description": "产品线描述",
+      "currentMergedContent": "<p>...</p>",
+      "isProcessing": false,
+      "version": 3,
+      "documentCount": 12,
+      "featureCount": 156,
+      "createdAt": "2026-03-01T10:00:00.000Z",
+      "updatedAt": "2026-03-20T08:30:00.000Z"
+    }
+  ]
+}
+```
+
+#### GET `/product-lines/:id` — 获取单个产品线详情
+#### POST `/product-lines` — 新建产品线
+#### PUT `/product-lines/:id` — 编辑产品线
+#### PUT `/product-lines/:id/merged-content` — 人工编辑合并文档
+#### POST `/product-lines/:id/generate-baseline` — 按知识快照生成基线
+#### GET `/product-lines/:id/download` — 下载当前基线文档
+#### DELETE `/product-lines/:id` — 软删除产品线
 
 #### PUT `/product-lines/:id/merged-content` — 人工编辑合并文档
 
-> 不触发 AI 重新分析，仅更新 `currentMergedContent`
-
 **Request Body**:
 ```json
 {
-  "content": "<h1>产品需求</h1><p>...</p>"
+  "content": "<p>最新基线 HTML</p>"
 }
 ```
 
+**说明**:
+- `content` 必须为 HTML 富文本。
+- 该接口仅更新当前基线内容，不触发 AI 重新分析。
+
+#### POST `/product-lines/:id/generate-baseline` — 按知识快照生成基线
+
+**Request Body**: 无
+
+**前置条件**:
+- 当前产品线至少存在 2 条有效知识分片，否则返回：
+```json
+{
+  "success": false,
+  "error": "当前有效知识分片不足 2 条，无法生成基线"
+}
+```
+
+**Response 200**:
+```json
+{
+  "success": true,
+  "data": {
+    "content": "<h1>自动生成的基线 HTML</h1>",
+    "coverage": {
+      "groupCount": 4,
+      "coveredKeys": ["账号.登录", "订单.退款"]
+    },
+    "chunkCount": 12
+  },
+  "message": "基线已按知识快照生成，图谱任务已异步触发"
+}
+```
+
+**说明**:
+- 成功后会更新 `currentMergedContent`，并使 `version + 1`。
+- 该接口会异步触发图谱清理与重建，但不会额外推送专门的基线生成 WebSocket 事件。
+
+#### GET `/product-lines/:id/download` — 下载当前基线文档
+
+**说明**:
+- 当存在 `currentMergedContent` 时，将基线 HTML 包装并转换为 `.docx` 下载。
+- 若当前无基线内容，返回错误：`该产品线暂无基线文档内容可下载`。
+
 ---
 
-#### DELETE `/product-lines/:id` — 软删除产品线
-
-> 二次确认应在前端完成；后端执行软删除（设置 `deletedAt`）
-
----
-
-### 6.4 迭代文档模块
+### 6.5 迭代文档模块
 
 #### GET `/documents` — 获取文档列表
 
 **Query Params**:
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| productLineId | uuid | 按产品线过滤（可选）|
-| page | number | 页码，默认1 |
-| pageSize | number | 每页数量，默认20 |
+- `productLineId`: 按产品线过滤（可选）
+- `page`: 页码，默认 `1`
+- `pageSize`: 每页数量，默认 `20`
+
+**status 枚举**: `waiting` | `pending_execution` | `processing` | `conflict` | `success` | `failed` | `graph_processing` | `graph_failed`
 
 **Response 200**:
 ```json
@@ -521,45 +470,54 @@ Authorization: Bearer <token>
       {
         "id": "uuid",
         "productLineId": "uuid",
-        "productLineName": "用户中心",
-        "projectName": "登录流程优化",
-        "jiraNumbers": ["PLM-123", "PLM-124"],
-        "fileName": "需求文档_v2.docx",
-        "fileUrl": "https://oss.example.com/docs/...",
+        "productLineName": "支付产品线",
+        "projectName": "收银台升级",
+        "jiraNumbers": ["PAY-101"],
+        "fileName": "v2.docx",
+        "fileUrl": "/uploads/1742440000000_v2.docx",
         "fileType": "docx",
-        "status": "success",
-        "summary": "本次迭代优化了登录失败重试机制，新增短信验证码登录...",
+        "status": "graph_processing",
+        "summary": "补充退款审批能力",
         "errorMessage": null,
-        "retryCount": 0,
-        "createdAt": "2026-03-06T10:00:00Z",
-        "updatedAt": "2026-03-06T10:05:00Z"
+        "retryCount": 1,
+        "createdAt": "2026-03-20T08:30:00.000Z",
+        "updatedAt": "2026-03-20T08:40:00.000Z",
+        "aiTasks": [
+          {
+            "id": "uuid",
+            "type": "compare",
+            "status": "success",
+            "error": null
+          }
+        ]
       }
     ],
-    "total": 38,
+    "total": 1,
     "page": 1,
     "pageSize": 20
   }
 }
 ```
 
----
+#### GET `/documents/:id` — 获取单个文档详情
 
-#### GET `/documents/:id` — 获取文档详情
-
-**Response 200**: 含 `parsedContent`（AI 解析内容）和 `aiTasks`（各步 AI 调用记录）
-
----
+**说明**:
+- 返回文档完整信息、`parsedContent` 以及按时间排序的 `aiTasks`。
 
 #### POST `/documents` — 上传需求文档 📎Multipart
 
-**Content-Type**: `multipart/form-data`
+**Request Body**:
+- `file`: `.docx` / `.pdf` / `.md` / `.html` / `.htm`
+- `productLineId`: UUID
+- `projectName`: String
+- `jiraNumbers`: JSON String 或逗号分隔字符串
+- `summary`: String（可选）
 
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| file | File | ✅ | .docx 或 .pdf，最大 50MB |
-| productLineId | string | ✅ | 目标产品线 UUID |
-| projectName | string | ✅ | 项目名称 |
-| jiraNumbers | string | ❌ | JSON 数组字符串，如 `["PLM-123"]` |
+**流程变更说明**:
+1. 文件同步写入本地 `public/uploads`，并上传至 Kimi Files API。
+2. 数据库创建记录，状态为 `waiting`，保存 `fileId`。
+3. 任务入队。
+4. 返回 201。
 
 **Response 201**:
 ```json
@@ -567,44 +525,52 @@ Authorization: Bearer <token>
   "success": true,
   "data": {
     "id": "uuid",
-    "status": "processing",
-    "message": "文档上传成功，AI 处理已开始，请稍后查看结果"
+    "status": "waiting",
+    "message": "文档上传成功，已加入处理队列，请稍后查看结果"
   }
 }
 ```
 
-**错误 409** — 产品线正在处理时:
-```json
-{
-  "success": false,
-  "error": "该产品线当前有文档正在处理中，请稍后再试",
-  "code": "PRODUCT_LINE_BUSY"
-}
-```
+#### PUT `/documents/:id` — 编辑文档并重新进入比对队列
 
----
+**说明**:
+- 支持修改 `projectName`、`jiraNumbers`、`summary`，也可重新上传文件。
+- 当前仅允许在非 `success`、非 `processing` 状态下编辑。
+- 成功后文档状态会重置为 `waiting` 并重新入队。
 
-#### PUT `/documents/:id/retry` — 重试处理失败的文档 📎Multipart（可选）
+#### PUT `/documents/:id/retry` — 重试处理失败的文档
 
-> 仅 `status=failed` 的文档可调用。可选择重新上传文件，也可沿用原文件（不传 file 字段）
+**说明**:
+- 仅 `failed` 或 `graph_failed` 状态可用。
+- 可选重新上传文件；若未上传则复用原有文件信息。
+- 若存在排在前面的未完成文档，则拒绝重试。
 
----
+#### POST `/documents/:id/steps/:step/retry` — 手动重试失败步骤
+
+**Path Params**:
+- `step`: `parse` | `compare` | `extract` | `graph`
+
+**说明**:
+- 仅 `failed` 或 `graph_failed` 状态文档可触发。
+- `graph` 步骤会将文档状态重置为 `graph_processing`，其他步骤重置为 `processing`。
+- 若存在排在前面的未完成文档，则拒绝重试。
+
+#### GET `/documents/:id/download` — 下载原始上传文档
+
+**说明**:
+- 从服务器当前保存的原始文件路径下载。
+- 若物理文件不存在，将返回错误。
 
 #### DELETE `/documents/:id` — 删除文档
 
-> `status=processing` 时不可删除
-
 ---
 
-### 6.5 全量功能库模块
+### 6.6 AI 任务模块
 
-#### GET `/features` — 获取功能树（树形结构）
+#### GET `/ai-tasks` — 查询文档 AI 步骤状态
 
 **Query Params**:
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| productLineId | uuid | ✅ 必填 |
-| search | string | 按功能名称搜索（可选）|
+- `docId`: 文档 ID（必填）
 
 **Response 200**:
 ```json
@@ -612,305 +578,72 @@ Authorization: Bearer <token>
   "success": true,
   "data": [
     {
-      "id": "uuid",
-      "parentId": null,
-      "name": "用户管理",
-      "description": "负责用户账号相关功能",
-      "type": "module",
-      "status": "unchanged",
-      "order": 0,
-      "children": [
-        {
-          "id": "uuid",
-          "parentId": "uuid",
-          "name": "账号注册",
-          "description": "支持手机号注册...",
-          "type": "feature",
-          "status": "modified",
-          "order": 0,
-          "children": [],
-          "histories": [
-            {
-              "id": "uuid",
-              "docId": "uuid",
-              "docName": "需求文档_v2.docx",
-              "type": "modified",
-              "description": "新增支持邮箱注册",
-              "date": "2026-03-06T10:00:00Z"
-            }
-          ]
-        }
-      ],
-      "histories": []
+      "stepIndex": 1,
+      "step": "parse",
+      "stepLabel": "文档解析",
+      "taskId": "uuid",
+      "status": "success",
+      "attempt": 1,
+      "maxAttempts": 3,
+      "error": null,
+      "result": {},
+      "startedAt": "2026-03-20T08:30:00.000Z",
+      "finishedAt": "2026-03-20T08:31:00.000Z",
+      "canRetry": false
     }
   ]
 }
 ```
 
-**type 枚举**: `module` | `feature`
-**status 枚举**: `added` | `modified` | `deleted` | `unchanged`
+#### POST `/ai-tasks/:taskId/retry` — 手动重试失败步骤
+
+**说明**:
+- 仅支持 `compare`、`merge`、`extract`、`graph` 等最终失败步骤。
+- `parse` 失败需重新上传文件，不支持通过该接口直接恢复。
+- 接口会先返回成功，再异步执行对应步骤及其后续流程。
 
 ---
 
-#### GET `/features/:id/history` — 获取功能节点版本变更历史
+### 6.7 全量功能库模块
 
----
-
+#### GET `/features` — 获取功能树
 #### POST `/features` — 手动新增功能节点
-
-**Request Body**:
-```json
-{
-  "productLineId": "uuid",
-  "parentId": "uuid",
-  "name": "短信验证码登录",
-  "description": "用户可通过手机短信验证码登录系统",
-  "type": "feature"
-}
-```
-
----
-
 #### PUT `/features/:id` — 手动编辑功能节点
-
-**Request Body**:
-```json
-{
-  "name": "短信/邮箱验证码登录",
-  "description": "用户可通过短信或邮箱验证码登录系统"
-}
-```
-
----
-
 #### DELETE `/features/:id` — 手动删除功能节点
 
-> 含子节点的父级删除：软删除所有子孙，并在父节点写入删除记录
+（详情同 v1.0）
 
 ---
 
-### 6.6 冲突检测模块
+### 6.8 冲突检测模块
 
 #### GET `/conflicts` — 获取冲突工单列表
-
-**Query Params**:
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| productLineId | uuid | 按产品线过滤（可选）|
-| status | string | `pending` \| `resolved`（可选）|
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": [
-    {
-      "id": "uuid",
-      "docId": "uuid",
-      "productLineId": "uuid",
-      "productLineName": "用户中心",
-      "fileName": "需求文档_v2.docx",
-      "projectName": "登录流程优化",
-      "status": "pending",
-      "totalCount": 3,
-      "resolvedCount": 1,
-      "unresolvedCount": 2,
-      "firstConflictDesc": "登录失败次数限制规则与旧版本冲突",
-      "createdAt": "2026-03-06T10:00:00Z",
-      "resolvedAt": null
-    }
-  ]
-}
-```
-
----
-
 #### GET `/conflicts/:id` — 获取冲突工单详情
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "data": {
-    "id": "uuid",
-    "docId": "uuid",
-    "productLineName": "用户中心",
-    "fileName": "需求文档_v2.docx",
-    "projectName": "登录流程优化",
-    "status": "pending",
-    "items": [
-      {
-        "id": "uuid",
-        "description": "登录失败次数限制规则与旧版本冲突",
-        "originalText": "旧版本：连续失败5次锁定账号30分钟",
-        "targetText": "新版本：连续失败3次发送验证码，10次锁定账号",
-        "resolved": false,
-        "resolutionText": null
-      },
-      {
-        "id": "uuid",
-        "description": "密码找回流程步骤不一致",
-        "originalText": "旧版本：手机号验证 → 重置密码",
-        "targetText": "新版本：手机号验证 → 邮箱二次验证 → 重置密码",
-        "resolved": true,
-        "resolutionText": "采用新版本流程，增加邮箱验证步骤提高安全性"
-      }
-    ],
-    "createdAt": "2026-03-06T10:00:00Z",
-    "resolvedAt": null
-  }
-}
-```
-
----
-
 #### PUT `/conflicts/:id/items/:itemId/resolve` — 确认解决单条冲突
 
-**Request Body**:
-```json
-{
-  "resolutionText": "采用新版本规则：连续失败3次发送验证码，10次锁定账号，以提升安全性同时兼顾用户体验"
-}
-```
-
-**Response 200**:
-```json
-{
-  "success": true,
-  "message": "已解决，剩余 1 条",
-  "data": {
-    "remainingCount": 1
-  }
-}
-```
-
-**当最后一条冲突解决时**:
-```json
-{
-  "success": true,
-  "message": "全部冲突已解决，正在生成新版本...",
-  "data": {
-    "remainingCount": 0
-  }
-}
-```
-> 此时后端异步触发 Step 3b + Step 4，通过 WebSocket 推送最终完成状态
+（详情同 v1.0）
 
 ---
 
 ## 7. WebSocket 事件
 
-**连接**: `ws://localhost:3000`（Socket.IO 协议）
-
-### 客户端发送事件
-
-| 事件名 | 参数 | 说明 |
-|--------|------|------|
-| `subscribe:productLine` | `productLineId: string` | 订阅产品线的文档状态更新 |
-| `unsubscribe:productLine` | `productLineId: string` | 取消订阅 |
-
-### 服务端推送事件
-
-#### `documentStatusUpdate` — 文档状态变更
-
-```typescript
-{
-  docId: string
-  status: 'processing' | 'conflict' | 'success' | 'failed'
-  // 冲突工单完成时额外携带：
-  conflictId?: string
-  conflictStatus?: 'resolved'
-}
-```
-
-**前端使用示例**:
-```typescript
-const socket = io('http://localhost:3000')
-
-// 登录后订阅有权限的产品线
-socket.emit('subscribe:productLine', productLineId)
-
-// 监听文档状态变更
-socket.on('documentStatusUpdate', ({ docId, status }) => {
-  // 更新文档列表中对应文档的状态
-  updateDocumentStatus(docId, status)
-})
-```
+（详情同 v1.0）
 
 ---
 
 ## 8. 错误码说明
 
-| HTTP 状态码 | code | 说明 |
-|-------------|------|------|
-| 400 | `VALIDATION_ERROR` | 请求参数校验失败 |
-| 401 | `UNAUTHORIZED` | 未登录或 Token 失效 |
-| 403 | `FORBIDDEN` | 无权限访问此资源 |
-| 404 | `NOT_FOUND` | 资源不存在 |
-| 409 | `CONFLICT` | 数据冲突（如产品线名称重复）|
-| 409 | `PRODUCT_LINE_BUSY` | 产品线正在处理文档 |
-| 500 | `INTERNAL_ERROR` | 服务器内部错误 |
+（详情同 v1.0）
 
 ---
 
 ## 9. 环境配置与启动
 
-### 前置依赖
-
-- Node.js >= 18
-- PostgreSQL >= 14
-- Redis >= 6
-
-### 快速启动
-
-```bash
-# 1. 安装依赖
-npm install
-
-# 2. 复制环境变量
-cp .env.example .env
-# 编辑 .env，填写 DATABASE_URL、REDIS_URL、KIMI_API_KEY 等
-
-# 3. 数据库迁移
-npx prisma migrate dev --name init
-
-# 4. 初始化种子数据
-npm run db:seed
-
-# 5. 启动开发服务
-npm run dev
-```
-
-### Docker Compose 快速环境
-
-```yaml
-version: '3.8'
-services:
-  postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: product_line_mgmt
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password
-    ports:
-      - "5432:5432"
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-```
-
-```bash
-docker compose up -d
-```
-
 ### Kimi K2.5 API Key 获取
-
 1. 访问 https://platform.moonshot.ai
-2. 注册账号并充值（Tier 1 最低 ¥10）
+2. 注册账号并充值
 3. 创建 API Key，填入 `.env` 的 `KIMI_API_KEY`
 
 ---
 
-*文档生成时间：2026-03-12 | 对应 PRD v3.0*
+*文档更新时间：2026-03-31 | 对应 PRD v4.2*

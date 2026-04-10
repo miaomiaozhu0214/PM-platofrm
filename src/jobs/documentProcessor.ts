@@ -14,8 +14,8 @@
  *   完整进度事件结构（事件名: aiTaskProgress）：
  *   {
  *     docId:       string
- *     step:        'parse'|'compare'|'merge'|'extract'
- *     stepLabel:   '文档解析'|'版本比对'|'内容合并'|'功能提取'
+ *     step:        'parse'|'compare'|'extract'|'graph'（merge 为历史兼容）
+ *     stepLabel:   '文档解析'|'版本比对'|'功能提取'|'图谱提取'
  *     stepIndex:   1|2|3|4
  *     event:       'started'|'success'|'retrying'|'failed'
  *     attempt:     number   // 当前第几次尝试
@@ -48,27 +48,52 @@ import IORedis from 'ioredis'
 import { prisma } from '../utils/prisma'
 import { logger } from '../utils/logger'
 import { DocumentStatus, AiTaskType, AiTaskStatus, FeatureStatus, FeatureType } from '@prisma/client'
+import { writeOntologyToNeo4j, getRelatedEntities, clearProductLineGraph, getAllEntitiesSummary } from '../utils/neo4j'
 import {
   parseDocumentContent,
   compareDocuments,
-  mergeDocuments,
-  mergeAfterConflictResolution,
   extractFeatureChanges,
+  getFileContent,
+  extractGraphTriplets
 } from '../services/kimi.service'
-import { extractTextFromBuffer, buildFeatureTreeSummary } from '../utils/documentParser'
+import { buildFeatureTreeSummary, extractHtmlChunks, filterRelevantChunks, reconstructHtml, extractRichHtmlFromBuffer } from '../utils/documentParser'
 import { io } from '../index'
 import type { ParseResult, CompareResult, DifferenceDto } from '../types'
+import { marked } from 'marked'
+import fs from 'fs'
+import path from 'path'
+import { buildStep4InputFromDiffs, persistKnowledgeFromContent, retrieveCompareKnowledgeContext } from '../services/knowledge.service'
 
 // ─── 常量 ─────────────────────────────────────────────────────────────────────
 
-const MAX_STEP_ATTEMPTS = Number(process.env.KIMI_STEP_MAX_ATTEMPTS) || 3
-const RETRY_BASE_DELAY_MS = Number(process.env.KIMI_RETRY_BASE_DELAY_MS) || 8_000
+const MAX_STEP_ATTEMPTS = Number(process.env.KIMI_STEP_MAX_ATTEMPTS) || 5
+const RETRY_BASE_DELAY_MS = Number(process.env.KIMI_RETRY_BASE_DELAY_MS) || 15_000
 
-const STEP_META: Record<AiTaskType, { label: string; index: number }> = {
+const STEP_META: Record<string, { label: string; index: number }> = {
   parse:   { label: '文档解析',   index: 1 },
   compare: { label: '版本比对',   index: 2 },
-  merge:   { label: '内容合并',   index: 3 },
-  extract: { label: '功能提取',   index: 4 },
+  merge:   { label: '历史兼容-内容合并', index: 3 },
+  extract: { label: '功能提取',   index: 3 },
+  graph:   { label: '图谱提取',   index: 4 },
+}
+
+function getTimeoutPhaseFromError(err: unknown): string {
+  return String(err).match(/\[(before_response|during_response|after_response_parse)\]/)?.[1] ?? 'unknown'
+}
+
+function classifyRootCause(timeoutPhase: string, err: unknown): string {
+  const msg = String(err).toLowerCase()
+  if (msg.includes('[coverage_incomplete]') || msg.includes('覆盖不完整')) return 'coverage_incomplete'
+  if (timeoutPhase === 'before_response') {
+    if (msg.includes('504') || msg.includes('gateway')) return 'gateway_timeout_before_response'
+    return 'request_or_network_failure'
+  }
+  if (timeoutPhase === 'after_response_parse') {
+    if (msg.includes('504')) return 'gateway_timeout_after_response'
+    if (msg.includes('json') || msg.includes('parse')) return 'invalid_or_truncated_output'
+    return 'response_parse_failure'
+  }
+  return 'unknown'
 }
 
 // ─── Redis & 队列 ─────────────────────────────────────────────────────────────
@@ -85,8 +110,8 @@ export function getProductLineQueueName(productLineId: string): string {
 export interface DocumentJobData {
   docId: string
   productLineId: string
-  fileBuffer: { type: 'Buffer'; data: number[] } | Buffer
-  fileType: 'docx' | 'pdf'
+  fileId: string // Kimi Files API file_id
+  fileType: 'docx' | 'pdf' | 'md' | 'html'
 }
 
 const activeWorkers = new Map<string, Worker<DocumentJobData>>()
@@ -99,14 +124,17 @@ export function getProductLineQueue(productLineId: string) {
       removeOnComplete: { count: 50 },
       removeOnFail: { count: 20 },
     },
+    // Skip redis version check to support older redis versions
+    skipVersionCheck: true,
   })
 }
 
 export async function enqueueDocumentJob(data: DocumentJobData): Promise<void> {
   const { productLineId, docId } = data
   const queue = getProductLineQueue(productLineId)
-  await queue.add(`doc-${docId}`, data, { jobId: `doc-${docId}` })
-  logger.info(`[Queue] docId=${docId} 已入队，产品线=${productLineId}`)
+  const jobId = `doc-${docId}-${Date.now()}`
+  await queue.add(`doc-${docId}`, data, { jobId })
+  logger.info(`[Queue] docId=${docId} 已入队，产品线=${productLineId} jobId=${jobId}`)
   if (!activeWorkers.has(productLineId)) {
     const worker = createProductLineWorker(productLineId)
     activeWorkers.set(productLineId, worker)
@@ -124,7 +152,15 @@ function createProductLineWorker(productLineId: string): Worker<DocumentJobData>
         maxRetriesPerRequest: null,
         enableReadyCheck: false,
       }) as any,
-      concurrency: 1,
+      concurrency: Number(process.env.WORKER_CONCURRENCY) || 2, // 允许单个产品线有一定的并发度
+      lockDuration: 600000, // 10分钟锁，防止长时间请求被误判为stalled
+      stalledInterval: 600000, // 10分钟stalled检测间隔
+      // Skip redis version check to support older redis versions
+      skipVersionCheck: true,
+      limiter: {
+        max: Number(process.env.BULLMQ_LIMITER_MAX) || 10, // 限制单位时间内的任务数
+        duration: Number(process.env.BULLMQ_LIMITER_DURATION) || 60000, // 默认每分钟最多处理10个任务，防止大模型API并发超限
+      }
     },
   )
   worker.on('completed', (job) => {
@@ -325,23 +361,183 @@ async function markDocumentFailed(docId: string, productLineId: string, error: s
   emitDocStatus(productLineId, docId, DocumentStatus.failed)
 }
 
+export function buildCompareTaskResult(compareResult: CompareResult) {
+  return {
+    hasConflict: compareResult.hasConflict,
+    conflictCount: compareResult.conflicts.length,
+    diffCount: compareResult.differences.length,
+    differences: compareResult.differences,
+    conflicts: compareResult.conflicts,
+    compareMode: compareResult.compareMode,
+    confidence: compareResult.confidence,
+    requiresManualReview: compareResult.requiresManualReview ?? false,
+    manualReviewReason: compareResult.manualReviewReason,
+    evidenceSummary: compareResult.evidenceSummary,
+  }
+}
+
+async function fetchRelatedEntitiesForCompare(productLineId: string, coveredFeatures: string[]) {
+  let relatedEntities: string[] = []
+  if (!coveredFeatures || coveredFeatures.length === 0) return relatedEntities
+  try {
+    const queryWords = coveredFeatures
+      .map((f) => {
+        const parts = f.split(/[>（）()、，,]/).map((s) => s.trim()).filter(Boolean)
+        return parts.length > 0 ? parts[parts.length - 1] : f
+      })
+      .filter((w) => w.length > 1 && !['新增', '修改', '删除', '取消'].includes(w))
+    if (queryWords.length > 0) {
+      relatedEntities = await getRelatedEntities(productLineId, queryWords)
+      if (relatedEntities.length > 0) {
+        logger.info(`[Job] Step2 注入图谱知识: 发现 ${relatedEntities.length} 个潜在相关下游节点`)
+      }
+    }
+  } catch (graphErr) {
+    logger.error(`[Job] Step2 图谱查询失败 (可忽略): ${graphErr}`)
+  }
+  return relatedEntities
+}
+
+export async function executeCompareWithFallback(params: {
+  productLineId: string
+  baselineContent: string
+  parseResult: ParseResult
+}): Promise<{ compareResult: CompareResult; step4BaselineReference: string }> {
+  const { productLineId, baselineContent, parseResult } = params
+  const relatedEntities = await fetchRelatedEntitiesForCompare(productLineId, parseResult.coveredFeatures)
+
+  if (baselineContent.trim()) {
+    const originalChunks = extractHtmlChunks(baselineContent)
+    const { relevantIndices } = filterRelevantChunks(originalChunks, parseResult.coveredFeatures, relatedEntities)
+    logger.info(`[Job] 切片优化: 原文档共 ${originalChunks.length} 块，结合图谱知识提取相关 ${relevantIndices.length} 块准备用于后续比对和合并。`)
+    const compareResult = await compareDocuments({
+      baselineContent,
+      targetContent: parseResult.content,
+      parseResult,
+      relatedEntitiesFromGraph: relatedEntities,
+      compareMode: 'full_baseline',
+      confidence: 'high',
+      requiresManualReview: false,
+      evidenceSummary: {
+        chunkCount: relevantIndices.length,
+        matchedFeatureCount: parseResult.coveredFeatures.length,
+        graphHintCount: relatedEntities.length,
+        usedFallback: false,
+      },
+    })
+    return { compareResult, step4BaselineReference: baselineContent }
+  }
+
+  const knowledgeContext = await retrieveCompareKnowledgeContext({
+    productLineId,
+    coveredFeatures: parseResult.coveredFeatures,
+    parsedContent: parseResult.content,
+    relatedEntities,
+  })
+
+  const evidenceSummary = {
+    chunkCount: knowledgeContext.chunks.length,
+    matchedFeatureCount: knowledgeContext.matchedFeatureCount,
+    graphHintCount: relatedEntities.length,
+    usedFallback: knowledgeContext.usedFallback,
+  }
+
+  if (knowledgeContext.chunks.length === 0) {
+    return {
+      compareResult: {
+        hasConflict: false,
+        conflicts: [],
+        differences: [],
+        compareMode: 'no_evidence_skip',
+        confidence: 'low',
+        requiresManualReview: true,
+        manualReviewReason: '未召回到可用于比对的历史知识分片，已跳过自动比对',
+        evidenceSummary,
+      },
+      step4BaselineReference: '',
+    }
+  }
+
+  const weakEvidence =
+    knowledgeContext.chunks.length < 3
+    || knowledgeContext.totalChunkChars < 2_000
+    || (parseResult.coveredFeatures.length > 0 && knowledgeContext.matchedFeatureCount === 0)
+  const requiresManualReview = weakEvidence || knowledgeContext.riskSignals.length > 0
+  const manualReasons: string[] = []
+  if (weakEvidence) manualReasons.push('命中知识分片不足，当前结论为低置信结果')
+  if (knowledgeContext.riskSignals.length > 0) manualReasons.push(`涉及高风险关键词：${knowledgeContext.riskSignals.join('、')}`)
+
+  const compareResult = await compareDocuments({
+    knowledgeChunks: knowledgeContext.chunks,
+    targetContent: parseResult.content,
+    parseResult,
+    relatedEntitiesFromGraph: relatedEntities,
+    compareMode: weakEvidence ? 'knowledge_chunks_weak' : 'knowledge_chunks',
+    confidence: weakEvidence ? 'low' : 'medium',
+    requiresManualReview,
+    manualReviewReason: manualReasons.join('；') || undefined,
+    evidenceSummary,
+  })
+  const step4BaselineReference = knowledgeContext.chunks
+    .map((chunk) => `<h3>${chunk.title || '历史知识片段'}</h3>${chunk.content}`)
+    .join('\n')
+  return { compareResult, step4BaselineReference }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 主处理函数
 // ═════════════════════════════════════════════════════════════════════════════
 
 async function processDocument(job: Job<DocumentJobData>): Promise<void> {
-  const { docId, productLineId, fileType } = job.data
+  const { docId, productLineId, fileId, fileType } = job.data
 
-  const fileBuffer = Buffer.isBuffer(job.data.fileBuffer)
-    ? job.data.fileBuffer
-    : Buffer.from((job.data.fileBuffer as { type: 'Buffer'; data: number[] }).data)
+  logger.info(`[Job] ▶ 开始处理文档 docId=${docId} productLine=${productLineId} fileId=${fileId}`)
 
-  logger.info(`[Job] ▶ 开始处理文档 docId=${docId} productLine=${productLineId}`)
+  // 检查产品线是否正在处理其他文档（如果遇到意外并发）
+  const plCheck = await prisma.productLine.findUnique({ where: { id: productLineId } })
+  if (!plCheck) { logger.error(`[Job] 产品线不存在 ${productLineId}`); return }
+  
+  // 检查当前文档是否在其他地方被标记为冲突或失败
+  const currentDocCheck = await prisma.document.findUnique({ where: { id: docId } })
+  if (currentDocCheck?.status === DocumentStatus.conflict || currentDocCheck?.status === DocumentStatus.failed) {
+    logger.info(`[Job] 文档 ${docId} 状态已为 ${currentDocCheck.status}，跳过处理`)
+    return
+  }
 
-  const productLine = await prisma.productLine.findUnique({ where: { id: productLineId } })
-  if (!productLine) { logger.error(`[Job] 产品线不存在 ${productLineId}`); return }
+  // 检查是否有前置未完成的文档（防御性检查，确保顺序）
+  const previousPendingDocs = await prisma.document.findFirst({
+    where: {
+      productLineId,
+      createdAt: { lt: currentDocCheck?.createdAt },
+      status: { in: [DocumentStatus.waiting, DocumentStatus.processing, DocumentStatus.graph_processing, DocumentStatus.conflict] }
+    }
+  })
+  
+  if (previousPendingDocs) {
+    logger.warn(`[Job] 发现排在前面的文档 ${previousPendingDocs.id} 尚未处理完成（当前状态：${previousPendingDocs.status}）。将当前任务重新入队推迟执行。`)
+    // 抛出错误让 BullMQ 延迟重试，或者手动延迟
+    await job.moveToDelayed(Date.now() + 10000, job.token!)
+    return
+  }
 
-  await prisma.productLine.update({ where: { id: productLineId }, data: { isProcessing: true } })
+  // 更新状态为 processing
+  await prisma.$transaction([
+    prisma.document.update({
+      where: { id: docId },
+      data: { status: DocumentStatus.processing },
+    }),
+    prisma.productLine.update({
+      where: { id: productLineId },
+      data: { isProcessing: true },
+    }),
+  ])
+  emitDocStatus(productLineId, docId, DocumentStatus.processing)
+  const firstDoc = await prisma.document.findFirst({
+    where: { productLineId },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true },
+  })
+  const forcedDocType = firstDoc?.id === docId ? 'full' : 'partial'
 
   // ─── Step 1: 文档解析（带重试） ────────────────────────────────────────────
   const parseTask = await createAiTask(docId, AiTaskType.parse)
@@ -350,61 +546,69 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
   let parseResult: ParseResult
 
   try {
+    // If summary is already populated (from early parse step in upload), we skip full parsing to save time/tokens
+    // Or we could parse it again but just not overwrite it if the frontend already confirmed it.
+    // For simplicity, we re-parse to get coveredFeatures
+    const rawText = await getFileContent(fileId)
+    if (!rawText || rawText.trim().length < 50) throw new Error('文档内容为空或过短，无法解析')
     parseResult = await runWithRetry(
       productLineId, docId, AiTaskType.parse, parseTask.id,
       async () => {
-        const rawText = await extractTextFromBuffer(fileBuffer, fileType)
-        if (!rawText || rawText.trim().length < 50) throw new Error('文档内容为空或过短，无法解析')
-        return parseDocumentContent(rawText)
+        return parseDocumentContent(rawText, forcedDocType)
       },
       (err) => ({ step: 'parse', fileType, errorMsg: String(err) }),
     )
 
+    // Only update summary if it wasn't already set by the user/upload step
+    const currentDoc = await prisma.document.findUnique({ where: { id: docId } })
+    
     await prisma.document.update({
       where: { id: docId },
       data: {
-        parsedContent: parseResult.content.slice(0, 200_000),
-        summary:       parseResult.summary.slice(0, 500),
+        parsedContent: parseResult.content, // Ensure we save the full content, not sliced
+        summary: currentDoc?.summary || parseResult.summary.slice(0, 500),
       },
     })
+    
     await updateAiTaskSuccess(parseTask.id, {
       docType:         parseResult.docType,
       coveredFeatures: parseResult.coveredFeatures,
-      summary:         parseResult.summary,
+      summary:         currentDoc?.summary || parseResult.summary,
     })
     emitProgress(productLineId, docId, AiTaskType.parse, 'success', parseTask.id, {
       payload: { docType: parseResult.docType, coveredCount: parseResult.coveredFeatures.length },
     })
   } catch (err) {
+    // 如果是 getFileContent 之类的外部错误抛出，我们需要确保 AiTask 也被标记为失败
+    await updateAiTaskFailed(parseTask.id, String(err), true, 1)
     await markDocumentFailed(docId, productLineId, `Step1 解析失败：${String(err)}`)
     return
   }
 
-  // ─── Step 2: 版本比对（带重试） ────────────────────────────────────────────
+  // ─── 如果是全量文档或首次基线文档，清空旧知识图谱 ────────────────────────────────
   const freshPL = await prisma.productLine.findUnique({ where: { id: productLineId } })
   const baselineContent = freshPL?.currentMergedContent ?? ''
 
-  if (!baselineContent.trim()) {
-    logger.info(`[Job] 产品线无基线，第一份文档建立基线 docId=${docId}`)
-    const compareTask = await createAiTask(docId, AiTaskType.compare)
-    emitProgress(productLineId, docId, AiTaskType.compare, 'started', compareTask.id)
-    await updateAiTaskSuccess(compareTask.id, { skipped: true, reason: 'no_baseline' })
-    emitProgress(productLineId, docId, AiTaskType.compare, 'success', compareTask.id, {
-      payload: { skipped: true },
-    })
-    await handleFirstDocument(docId, productLineId, parseResult)
-    return
+  if (parseResult.docType === 'full' || !baselineContent.trim()) {
+    try {
+      await clearProductLineGraph(productLineId)
+      logger.info(`[Job] 已清空产品线 ${productLineId} 的历史知识图谱数据 (原因: 全量文档或首次上传)`)
+    } catch (graphErr) {
+      logger.error(`[Job] 清空历史知识图谱数据失败: ${graphErr}`)
+    }
   }
 
+  // ─── Step 2: 版本比对（带重试） ────────────────────────────────────────────
   const compareTask = await createAiTask(docId, AiTaskType.compare)
   emitProgress(productLineId, docId, AiTaskType.compare, 'started', compareTask.id)
 
   let compareResult: CompareResult
+  let step4BaselineReference = baselineContent
 
   try {
-    compareResult = await runWithRetry(
+    const compareExecution = await runWithRetry(
       productLineId, docId, AiTaskType.compare, compareTask.id,
-      () => compareDocuments(baselineContent, parseResult.content, parseResult),
+      () => executeCompareWithFallback({ productLineId, baselineContent, parseResult }),
       (err) => ({
         step: 'compare',
         parsedContent:   parseResult.content.slice(0, 50_000),
@@ -413,18 +617,21 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
         errorMsg:        String(err),
       }),
     )
-    await updateAiTaskSuccess(compareTask.id, {
-      hasConflict:   compareResult.hasConflict,
-      conflictCount: compareResult.conflicts.length,
-      diffCount:     compareResult.differences.length,
-    })
+    compareResult = compareExecution.compareResult
+    step4BaselineReference = compareExecution.step4BaselineReference
+    await updateAiTaskSuccess(compareTask.id, buildCompareTaskResult(compareResult))
     emitProgress(productLineId, docId, AiTaskType.compare, 'success', compareTask.id, {
       payload: {
         hasConflict:   compareResult.hasConflict,
         conflictCount: compareResult.conflicts.length,
+        compareMode: compareResult.compareMode,
+        confidence: compareResult.confidence,
+        requiresManualReview: compareResult.requiresManualReview ?? false,
       },
     })
   } catch (err) {
+    // 确保任务状态能正确流转
+    await updateAiTaskFailed(compareTask.id, String(err), true, 1)
     await markDocumentFailed(docId, productLineId, `Step2 比对失败：${String(err)}`)
     return
   }
@@ -432,6 +639,11 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
   // ─── 有冲突 → 创建工单，暂停队列 ─────────────────────────────────────────
   if (compareResult.hasConflict && compareResult.conflicts.length > 0) {
     try {
+      // 先删除可能存在的旧冲突工单（例如重试场景下）
+      await prisma.conflictOrder.deleteMany({
+        where: { docId }
+      })
+
       await prisma.$transaction([
         prisma.conflictOrder.create({
           data: {
@@ -460,61 +672,80 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
     return
   }
 
-  // ─── Step 3: 自动合并（带重试） ────────────────────────────────────────────
-  const mergeTask = await createAiTask(docId, AiTaskType.merge)
-  emitProgress(productLineId, docId, AiTaskType.merge, 'started', mergeTask.id)
-
-  let mergedContent: string
-
-  try {
-    const mergeResult = await runWithRetry(
-      productLineId, docId, AiTaskType.merge, mergeTask.id,
-      () => mergeDocuments(
-        baselineContent,
-        compareResult.differences as DifferenceDto[],
-        parseResult.docType,
-      ),
-      (err) => ({
-        step:            'merge',
-        baselineSnippet: baselineContent.slice(0, 20_000),
-        differences:     compareResult.differences,
-        docType:         parseResult.docType,
-        errorMsg:        String(err),
-      }),
-    )
-    mergedContent = mergeResult.mergedContent
-
-    await updateAiTaskSuccess(mergeTask.id, { mergedLength: mergedContent.length })
-    emitProgress(productLineId, docId, AiTaskType.merge, 'success', mergeTask.id, {
-      payload: { mergedLength: mergedContent.length },
-    })
-  } catch (err) {
-    await markDocumentFailed(docId, productLineId, `Step3 合并失败：${String(err)}`)
+  if (compareResult.compareMode === 'no_evidence_skip') {
+    logger.info(`[Job] 产品线无基线且无有效知识证据，回退学习链路 docId=${docId}`)
+    const currentDoc = await prisma.document.findUnique({ where: { id: docId } })
+    const learningContent = await handleFirstDocument(parseResult, currentDoc?.fileUrl)
+    await runStep4AndFinalize(docId, productLineId, learningContent, parseResult.coveredFeatures, undefined, learningContent)
     return
   }
 
-  // ─── Step 4: 功能变更提取（带重试） ────────────────────────────────────────
-  await runStep4AndFinalize(docId, productLineId, mergedContent, parseResult.coveredFeatures)
+  const step4Input = buildStep4InputFromDiffs(
+    step4BaselineReference,
+    compareResult.differences as DifferenceDto[],
+  )
+  await runStep4AndFinalize(docId, productLineId, step4Input, parseResult.coveredFeatures, undefined, parseResult.content)
 }
 
 // ─── 第一份文档建立基线 ───────────────────────────────────────────────────────
 
-async function handleFirstDocument(
-  docId: string,
-  productLineId: string,
+export async function handleFirstDocument(
   parseResult: ParseResult,
-) {
-  const htmlContent = parseResult.content
-    .split('\n')
-    .map((line) => {
-      const t = line.trim()
-      if (!t) return ''
-      if (t.startsWith('#')) return `<h2>${t.replace(/^#+\s*/, '')}</h2>`
-      return `<p>${t}</p>`
-    })
-    .filter(Boolean)
-    .join('\n')
-  await runStep4AndFinalize(docId, productLineId, htmlContent, parseResult.coveredFeatures)
+  fileUrl?: string | null,
+): Promise<string> {
+  let htmlContent = ''
+
+  try {
+    // 尝试使用 mammoth 提取高保真 HTML（主要针对 docx）
+    if (fileUrl) {
+      // fileUrl 可能是本地路径或模拟的 OSS URL，这里为了演示，假设是本地路径或可以通过路径找到
+      // 实际上在之前的路由中，我们保存到了 uploads 目录。我们需要提取实际的本地路径。
+      let localPath = ''
+      if (fileUrl.startsWith('/uploads/')) {
+        // 本地相对路径模式
+        localPath = path.join(process.cwd(), 'public', fileUrl)
+      } else if (fileUrl.startsWith('http')) {
+        // 如果是完整的 URL（如 OSS_BASE_URL），尝试从 URL 中提取文件名并在本地 public/uploads 中寻找
+        const fileName = fileUrl.split('/').pop()
+        if (fileName) {
+          localPath = path.join(process.cwd(), 'public', 'uploads', fileName)
+        }
+      } else {
+        localPath = path.join(process.cwd(), fileUrl)
+      }
+
+      if (localPath && fs.existsSync(localPath)) {
+        const ext = path.extname(localPath).toLowerCase().slice(1)
+        if (ext === 'docx') {
+          logger.info(`[Job] 尝试提取高保真 HTML: ${localPath}`)
+          const buffer = fs.readFileSync(localPath)
+          const richHtml = await extractRichHtmlFromBuffer(buffer, 'docx')
+          if (richHtml) {
+            htmlContent = richHtml
+            logger.info(`[Job] 成功提取高保真 HTML，长度: ${htmlContent.length}`)
+          }
+        }
+      } else {
+        logger.warn(`[Job] 找不到本地文件，无法提取高保真 HTML: ${localPath}`)
+      }
+    }
+  } catch (err) {
+    logger.error(`[Job] 提取高保真 HTML 失败，回退到普通文本解析: ${err}`)
+  }
+
+  // 如果无法提取高保真 HTML（例如是 PDF，或者文件丢失），降级回退到 Markdown 解析
+  if (!htmlContent) {
+    logger.info(`[Job] 使用降级方案解析 Markdown 为 HTML`)
+    // 预处理：将 ASCII 表格（以 +--- 或 +=== 或 | 开头）包裹在代码块中，防止 marked 破坏其格式
+    let contentToParse = parseResult.content;
+    const tableRegex = /(?:^(?:\+[-=]+|\|).*?(?:\n|$))+/gm;
+    contentToParse = contentToParse.replace(tableRegex, (match) => '\n```text\n' + match.trim() + '\n```\n');
+
+    // 使用 marked 将 Markdown 格式的原始文本转换为标准的 HTML
+    htmlContent = await marked.parse(contentToParse)
+  }
+  
+  return htmlContent
 }
 
 // ─── Step 4 + 收尾（公开，供冲突解决后 / 手动重试调用） ──────────────────────
@@ -522,9 +753,10 @@ async function handleFirstDocument(
 export async function runStep4AndFinalize(
   docId: string,
   productLineId: string,
-  mergedContent: string,
+  step4Content: string,
   coveredFeatures: string[],
   existingTaskId?: string,
+  knowledgeSourceContent?: string,
 ): Promise<void> {
   const extractTaskId = existingTaskId ?? (await createAiTask(docId, AiTaskType.extract)).id
   emitProgress(productLineId, docId, AiTaskType.extract, 'started', extractTaskId)
@@ -538,10 +770,10 @@ export async function runStep4AndFinalize(
 
     const extractResult = await runWithRetry(
       productLineId, docId, AiTaskType.extract, extractTaskId,
-      () => extractFeatureChanges(mergedContent, featureTreeSummary, coveredFeatures),
+      () => extractFeatureChanges(step4Content, featureTreeSummary, coveredFeatures),
       (err) => ({
         step:            'extract',
-        mergedSnippet:   mergedContent.slice(0, 20_000),
+        mergedSnippet:   step4Content.slice(0, 20_000),
         coveredFeatures,
         errorMsg:        String(err),
       }),
@@ -555,12 +787,15 @@ export async function runStep4AndFinalize(
       payload: { changeCount: extractResult.changes.length },
     })
 
-    await applyFeatureChanges(docId, productLineId, mergedContent, extractResult.changes)
-    logger.info(`[Job] ✔ 文档处理全部完成 docId=${docId}`)
+    const sourceContent = (knowledgeSourceContent && knowledgeSourceContent.trim()) ? knowledgeSourceContent : step4Content
+    await applyFeatureChanges(docId, productLineId, sourceContent, extractResult.changes as any)
   } catch (err) {
-    // Step4 失败不阻塞：文档仍标记成功，但功能树不更新，释放产品线锁
-    logger.error(`[Job] Step4 失败（跳过功能树更新）docId=${docId}:`, err)
-    await finalizeSuccess(docId, productLineId, mergedContent)
+    logger.error(`[Job] Step4 提取失败 docId=${docId}:`, err)
+    if (extractTaskId) {
+      await updateAiTaskFailed(extractTaskId, String(err), true, 1)
+    }
+    await markDocumentFailed(docId, productLineId, `Step4 功能提取失败：${String(err)}`)
+    return
   }
 }
 
@@ -569,7 +804,7 @@ export async function runStep4AndFinalize(
 async function applyFeatureChanges(
   docId: string,
   productLineId: string,
-  mergedContent: string,
+  knowledgeContent: string,
   changes: Array<{
     path: string[]
     nodeType?: 'module' | 'feature'
@@ -684,16 +919,27 @@ async function applyFeatureChanges(
       }
     }
 
-    await tx.productLine.update({
-      where: { id: productLineId },
-      data:  { currentMergedContent: mergedContent, version: { increment: 1 }, isProcessing: false },
-    })
     await tx.document.update({
       where: { id: docId },
       data:  { status: DocumentStatus.success },
     })
+    await tx.productLine.update({
+      where: { id: productLineId },
+      data: { isProcessing: false },
+    })
   })
 
+  await persistKnowledgeFromContent({
+    productLineId,
+    docId,
+    content: knowledgeContent,
+    changes: changes.map((c) => ({
+      path: c.path,
+      type: c.type,
+      name: c.name,
+      description: c.description,
+    })),
+  })
   emitDocStatus(productLineId, docId, DocumentStatus.success)
 }
 
@@ -742,4 +988,55 @@ export async function closeAllWorkers(): Promise<void> {
   await Promise.all(Array.from(activeWorkers.values()).map((w) => w.close()))
   activeWorkers.clear()
   logger.info('[Worker] 所有 Worker 已关闭')
+}
+
+
+export async function runStep5AndFinalize(docId: string, productLineId: string, mergedContent: string, existingTaskId?: string) {
+  const graphTaskId = existingTaskId ?? (await createAiTask(docId, AiTaskType.graph)).id
+  emitProgress(productLineId, docId, AiTaskType.graph, 'started', graphTaskId)
+
+  try {
+    // 获取系统中已有的图谱实体名称，供 Kimi 提取时参考对齐
+    const existingEntities = await getAllEntitiesSummary(productLineId)
+    // 获取功能树中的已有模块和功能名称，也作为参考实体传入
+    const existingFeatures = await prisma.feature.findMany({
+      where: { productLineId, status: { not: FeatureStatus.deleted } },
+      select: { name: true, type: true }
+    })
+    const featureNames = existingFeatures.map(f => `${f.name} (Feature)`)
+    
+    // 合并并去重
+    const allKnownEntities = Array.from(new Set([...existingEntities, ...featureNames]))
+    const knownEntitiesText = allKnownEntities.join('\n')
+
+    const graphResult = await runWithRetry(
+      productLineId, docId, AiTaskType.graph, graphTaskId,
+      () => extractGraphTriplets(mergedContent, knownEntitiesText),
+      (err) => ({
+        step: 'graph',
+        errorMsg: String(err),
+      }),
+    )
+    
+    if (graphResult.relations && graphResult.relations.length > 0) {
+      await writeOntologyToNeo4j(productLineId, graphResult.relations)
+    }
+
+    await updateAiTaskSuccess(graphTaskId, { tripletCount: graphResult.relations?.length || 0 })
+    emitProgress(productLineId, docId, AiTaskType.graph, 'success', graphTaskId, {
+      payload: { tripletCount: graphResult.relations?.length || 0 }
+    })
+  } catch (graphErr) {
+    logger.error(`[Job] Step5 图谱提取失败 docId=${docId}:`, graphErr)
+    await updateAiTaskFailed(graphTaskId, String(graphErr), true, 1)
+    await prisma.$transaction([
+      prisma.document.update({ where: { id: docId }, data: { status: DocumentStatus.graph_failed, errorMessage: String(graphErr).slice(0, 1000) } }),
+      prisma.productLine.update({ where: { id: productLineId }, data: { isProcessing: false } })
+    ])
+    emitDocStatus(productLineId, docId, DocumentStatus.graph_failed)
+    return
+  }
+
+  await finalizeSuccess(docId, productLineId, mergedContent)
+  logger.info(`[Job] ✔ 文档处理全部完成 docId=${docId}`)
 }
