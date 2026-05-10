@@ -10,3 +10,16 @@ tmp/
 tsc-errors*.txt
 kimi_api_test_results.json
 real_doc_pipeline_report.json
+
+# macOS / IDE 系统文件
+.DS_Store
+**/.DS_Store
+
+# 本地虚拟环境（脚本/工具用，含三方库与可执行入口，不入库）
+.venv*/
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# 运行时上传产物：用户上传的需求文档与提取出的图片，不入库
+public/uploads/
