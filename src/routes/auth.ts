@@ -3,7 +3,7 @@ import { Router, Request, Response } from 'express'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { z } from 'zod'
-import { UserRole } from '@prisma/client'
+import { UserRole, UserStatus } from '@prisma/client'
 import { prisma } from '../utils/prisma'
 import { authenticate, requireAdmin } from '../middleware/auth'
 import { AuthRequest } from '../types'
@@ -172,6 +172,19 @@ router.get(
       orderBy: { createdAt: 'desc' },
     })
     res.json({ success: true, data: users.map((u) => toUserDto(u as UserQueryResult)) })
+  },
+)
+
+router.get(
+  '/user-options',
+  authenticate as any,
+  async (_req: Request, res: Response) => {
+    const users = await prisma.user.findMany({
+      where: { status: UserStatus.active },
+      select: { id: true, username: true, role: true },
+      orderBy: [{ role: 'asc' }, { username: 'asc' }],
+    })
+    res.json({ success: true, data: users })
   },
 )
 

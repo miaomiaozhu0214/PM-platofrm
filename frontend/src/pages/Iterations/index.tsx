@@ -5,13 +5,8 @@ import styles from './index.module.scss';
 import Sidebar from '../../components/Sidebar';
 import { toast } from 'react-hot-toast';
 import { io, Socket } from 'socket.io-client';
-import '@wangeditor/editor/dist/css/style.css'
-import { Editor, Toolbar } from '@wangeditor/editor-for-react'
-import type { IDomEditor } from '@wangeditor/editor'
 
 // Icons
-import iconBook from '../../assets/iterations/mmvuik2d-c5e73va.svg';
-import iconEditBaseline from '../../assets/iterations/mmvuik2d-og1apkw.svg';
 import iconUpload from '../../assets/iterations/mmvuik2d-17bcngk.svg';
 import iconList from '../../assets/iterations/mmvuik2d-fpy4809.svg';
 import iconDoc from '../../assets/iterations/mmvuik2d-ced4jqj.svg';
@@ -20,7 +15,6 @@ import iconMerged from '../../assets/iterations/mmvuik2d-ms48grs.svg';
 import iconEditList from '../../assets/iterations/mmvuik2d-tnaygps.svg';
 import iconDeleteList from '../../assets/iterations/mmvuik2d-a0woc4g.svg';
 import iconViewList from '../../assets/iterations/mmvuik2d-hy1ivlf.svg';
-import iconEmptyBaseline from '../../assets/iterations/mmvuja0m-kg2qfde.svg';
 import iconEmptyList from '../../assets/iterations/mmvuja0m-czk84zb.svg';
 
 import ViewDocumentModal from '../../components/Modal/ViewDocumentModal';
@@ -39,6 +33,7 @@ interface AiTask {
   type: string;
   status: string;
   error?: string | null;
+  result?: unknown;
 }
 
 interface CompareSummary {
@@ -54,11 +49,28 @@ interface DocumentItem {
   projectName: string;
   jiraNumbers: string[];
   summary: string;
-  status: 'waiting' | 'processing' | 'conflict' | 'success' | 'failed' | 'graph_processing' | 'graph_failed';
+  status: 'waiting' | 'preprocessing' | 'waiting_ai' | 'processing' | 'conflict' | 'success' | 'failed' | 'graph_processing' | 'graph_failed';
+  preprocessStatus?: 'processing' | 'completed' | 'failed' | string | null;
+  preprocessedMarkdown?: string | null;
+  preprocessError?: string | null;
   createdAt: string;
   aiTasks?: AiTask[];
   compareSummary?: CompareSummary | null;
 }
+
+type WorkbenchStepKey = 'parse' | 'compare' | 'extract' | 'graph';
+
+const WORKBENCH_STEPS: Array<{
+  key: WorkbenchStepKey;
+  title: string;
+  desc: string;
+  taskType?: string;
+}> = [
+  { key: 'parse', title: '文档解析', desc: '识别文档类型、摘要、涉及功能范围', taskType: 'parse' },
+  { key: 'compare', title: '文档比对', desc: '与当前基线或知识片段比对，识别冲突和差异', taskType: 'compare' },
+  { key: 'extract', title: '功能提取', desc: '从差异或合并内容中提取功能库变更', taskType: 'extract' },
+  { key: 'graph', title: '图谱提取', desc: '抽取实体关系并写入知识图谱', taskType: 'graph' },
+];
 
 const Iterations: React.FC = () => {
   const navigate = useNavigate();
@@ -68,22 +80,36 @@ const Iterations: React.FC = () => {
   const [currentPlData, setCurrentPlData] = useState<ProductLine | null>(null);
   
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
-  
-  // Edit mode for baseline
-  const [isFullScreenEditModalOpen, setIsFullScreenEditModalOpen] = useState(false);
-  const [editContent, setEditContent] = useState('');
-  
-  // editor instance
-  const [editor, setEditor] = useState<IDomEditor | null>(null);
 
   // Modal state
   const [isViewModalOpen, setIsViewModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [isMarkdownModalOpen, setIsMarkdownModalOpen] = useState(false);
+  const [isWorkbenchOpen, setIsWorkbenchOpen] = useState(false);
   const [isDeletingDoc, setIsDeletingDoc] = useState(false);
-  const [isGeneratingBaseline, setIsGeneratingBaseline] = useState(false);
   const [selectedDoc, setSelectedDoc] = useState<DocumentItem | null>(null);
+  const [selectedMarkdown, setSelectedMarkdown] = useState('');
+  const [activeWorkbenchStep, setActiveWorkbenchStep] = useState<WorkbenchStepKey>('parse');
+  const [isCursorParseRunning, setIsCursorParseRunning] = useState(false);
+  const [isKimiParseRunning, setIsKimiParseRunning] = useState(false);
+  const [isCursorCompareRunning, setIsCursorCompareRunning] = useState(false);
+  const [isKimiCompareRunning, setIsKimiCompareRunning] = useState(false);
+  const [isCursorExtractRunning, setIsCursorExtractRunning] = useState(false);
+  const [isKimiExtractRunning, setIsKimiExtractRunning] = useState(false);
+  const [cursorParseResult, setCursorParseResult] = useState('');
+  const [kimiParseResult, setKimiParseResult] = useState('');
+  const [cursorCompareResult, setCursorCompareResult] = useState('');
+  const [kimiCompareResult, setKimiCompareResult] = useState('');
+  const [cursorExtractResult, setCursorExtractResult] = useState('');
+  const [kimiExtractResult, setKimiExtractResult] = useState('');
+  const [selectedWorkbenchInputs, setSelectedWorkbenchInputs] = useState<Record<WorkbenchStepKey, string[]>>({
+    parse: ['preprocessed-markdown'],
+    compare: ['parse-latest'],
+    extract: ['compare-latest'],
+    graph: ['extract-latest'],
+  });
 
   // WebSocket Connection
   useEffect(() => {
@@ -137,7 +163,6 @@ const Iterations: React.FC = () => {
       const res = await axios.get(`/api/product-lines/${plId}`, { headers: { Authorization: `Bearer ${token}` } });
       if (res.data.success) {
         setCurrentPlData(res.data.data);
-        setEditContent(res.data.data.currentMergedContent || '');
       }
     } catch (err) {
       console.error(err);
@@ -174,18 +199,8 @@ const Iterations: React.FC = () => {
     if (currentProductLineId) {
       fetchProductLineDetail(currentProductLineId);
       fetchDocuments(currentProductLineId);
-      setIsFullScreenEditModalOpen(false);
     }
   }, [currentProductLineId]);
-
-  // 及时销毁 editor
-  useEffect(() => {
-    return () => {
-      if (editor == null) return;
-      editor.destroy();
-      setEditor(null);
-    };
-  }, [editor]);
 
   useEffect(() => {
     // Check local storage or route state to see if we should auto-open upload modal
@@ -194,41 +209,7 @@ const Iterations: React.FC = () => {
       setIsUploadModalOpen(true);
       localStorage.removeItem('autoOpenUpload');
     }
-    // If we also need to open edit mode
-    const shouldOpenEdit = localStorage.getItem('autoOpenEdit') === 'true';
-    if (shouldOpenEdit) {
-      setIsFullScreenEditModalOpen(true);
-      localStorage.removeItem('autoOpenEdit');
-    }
   }, []);
-
-  const handleSaveBaseline = async () => {
-    try {
-      const token = localStorage.getItem('token');
-      // 直接提交 HTML 内容，无需额外处理换行
-      const finalContent = editContent;
-      
-      await axios.put(`/api/product-lines/${currentProductLineId}/merged-content`, {
-        content: finalContent
-      }, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      toast.success('基线文档更新成功');
-      setIsFullScreenEditModalOpen(false);
-      fetchProductLineDetail(currentProductLineId);
-    } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.error || '保存失败');
-      } else {
-        toast.error('保存失败');
-      }
-    }
-  };
-
-  const handleOpenEditor = () => {
-    setEditContent(currentPlData?.currentMergedContent || '');
-    setIsFullScreenEditModalOpen(true);
-  };
 
   const handleDeleteDocument = async () => {
     if (!selectedDoc) return;
@@ -268,6 +249,9 @@ const Iterations: React.FC = () => {
   // };
 
   const getStepProgress = (doc: DocumentItem) => {
+    if (doc.preprocessStatus === 'processing' || doc.status === 'preprocessing') return '预处理中';
+    if (doc.preprocessStatus === 'completed' && doc.status === 'waiting_ai') return '待执行 AI 处理';
+    if (doc.preprocessStatus === 'failed') return '预处理失败';
     if (!doc.aiTasks || doc.aiTasks.length === 0) return '等待中';
     
     const stepNames: Record<string, string> = {
@@ -297,6 +281,382 @@ const Iterations: React.FC = () => {
     return `${stepName}中`;
   };
 
+  const handleViewMarkdown = (doc: DocumentItem) => {
+    setSelectedDoc(doc);
+    setSelectedMarkdown(doc.preprocessedMarkdown || '');
+    setIsMarkdownModalOpen(true);
+  };
+
+  const handleStartAiProcessing = async (doc: DocumentItem) => {
+    try {
+      const token = localStorage.getItem('token');
+      await axios.post(`/api/documents/${doc.id}/start-ai-processing`, {}, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      toast.success('已开始 AI 处理');
+      fetchDocuments(currentProductLineId);
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || '启动 AI 处理失败');
+      } else {
+        toast.error('启动 AI 处理失败');
+      }
+    }
+  };
+
+  const handleOpenWorkbench = (doc: DocumentItem, step: WorkbenchStepKey = 'parse') => {
+    if (doc.preprocessStatus !== 'completed' || !doc.preprocessedMarkdown?.trim()) {
+      const message = doc.preprocessStatus === 'failed'
+        ? '文档预处理失败，需重新预处理或重新上传后才能进入处理步骤'
+        : '文档预处理完成后才能进入历史文档处理工作台';
+      toast.error(message);
+      return;
+    }
+    setSelectedDoc(doc);
+    setActiveWorkbenchStep(step);
+    setCursorParseResult('');
+    setKimiParseResult('');
+    setCursorCompareResult('');
+    setKimiCompareResult('');
+    setCursorExtractResult('');
+    setKimiExtractResult('');
+    setIsWorkbenchOpen(true);
+  };
+
+  const getLatestTask = (doc: DocumentItem | null, taskType?: string) => {
+    if (!doc || !taskType) return null;
+    return [...(doc.aiTasks || [])].reverse().find(task => task.type === taskType) || null;
+  };
+
+  const getWorkbenchStepStatus = (doc: DocumentItem | null, step: typeof WORKBENCH_STEPS[number]) => {
+    if (!doc) return 'pending';
+    const task = getLatestTask(doc, step.taskType);
+    if (!task) return 'pending';
+    if (task.status === 'success') return 'success';
+    if (task.status === 'failed') return 'failed';
+    if (task.status === 'running' || task.status === 'retrying') return 'running';
+    return 'pending';
+  };
+
+  const getStatusText = (status: string) => {
+    if (status === 'success') return '已完成';
+    if (status === 'running') return '执行中';
+    if (status === 'failed') return '失败';
+    return '未执行';
+  };
+
+  const getStatusClassName = (status: string) => {
+    if (status === 'success') return styles.stepStatusSuccess;
+    if (status === 'running') return styles.stepStatusRunning;
+    if (status === 'failed') return styles.stepStatusFailed;
+    return styles.stepStatusPending;
+  };
+
+  const stringifyResult = (value: unknown) => {
+    if (value === undefined || value === null || value === '') return '';
+    if (typeof value === 'string') {
+      try {
+        return JSON.stringify(JSON.parse(value), null, 2);
+      } catch {
+        return value;
+      }
+    }
+    return JSON.stringify(value, null, 2);
+  };
+
+  const getWorkbenchArtifacts = (doc: DocumentItem | null) => {
+    if (!doc) return [];
+    const artifacts = [];
+
+    if (doc.preprocessedMarkdown) {
+      artifacts.push({
+        id: 'preprocessed-markdown',
+        label: '标准 Markdown',
+        source: doc.fileName.toLowerCase().endsWith('.md') ? '原始 Markdown' : '系统预处理',
+        preview: doc.preprocessedMarkdown.slice(0, 180),
+        fullContent: doc.preprocessedMarkdown,
+      });
+    }
+
+    if (currentPlData?.currentMergedContent) {
+      artifacts.push({
+        id: 'current-baseline',
+        label: '当前基线',
+        source: '基线',
+        preview: currentPlData.currentMergedContent.replace(/<[^>]+>/g, '').slice(0, 180),
+        fullContent: currentPlData.currentMergedContent,
+      });
+    }
+
+    (doc.aiTasks || []).forEach((task, index) => {
+      const resultText = stringifyResult(task.result) || task.error || '';
+      let provider = '';
+      try {
+        const parsed = typeof task.result === 'string' ? JSON.parse(task.result) : task.result;
+        provider = typeof parsed?.provider === 'string' ? parsed.provider : '';
+      } catch {
+        provider = '';
+      }
+      const providerLabel = provider === 'cursor'
+        ? 'Cursor SDK'
+        : provider === 'kimi'
+          ? 'Kimi'
+          : '';
+      artifacts.push({
+        id: `${task.type}-${task.id}`,
+        label: providerLabel ? `${providerLabel} ${task.type} 结果` : `${task.type} 第 ${index + 1} 次执行`,
+        source: `AI ${task.status}`,
+        preview: resultText ? resultText.slice(0, 180) : '当前接口未返回该步骤完整结果',
+        fullContent: resultText || '当前文档列表接口只返回任务状态，完整结果将在后续后端执行记录能力中补齐。',
+      });
+    });
+
+    return artifacts;
+  };
+
+  const getDefaultArtifactIdForStep = (stepKey: WorkbenchStepKey) => {
+    if (stepKey === 'parse') return 'preprocessed-markdown';
+    if (stepKey === 'compare') return 'parse-latest';
+    if (stepKey === 'extract') return 'compare-latest';
+    return 'extract-latest';
+  };
+
+  const buildParseInputsPayload = (selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => (
+    selectedInputs
+      .map(input => ({
+        id: input.id,
+        label: input.label,
+        source: input.source,
+        content: input.fullContent,
+      }))
+      .filter(input => input.content?.trim())
+  );
+
+  const appendWorkbenchTaskToSelectedDoc = (task: AiTask | undefined) => {
+    if (!task) return;
+    setSelectedDoc(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        aiTasks: [...(prev.aiTasks || []), task],
+      };
+    });
+  };
+
+  const handleRunParseWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsCursorParseRunning(true);
+    setCursorParseResult('');
+    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行文档解析...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/parse-with-cursor`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setCursorParseResult(result || 'Cursor SDK 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Cursor SDK 文档解析完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 文档解析失败', { id: loadingToastId });
+      } else {
+        toast.error('Cursor SDK 文档解析失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsCursorParseRunning(false);
+    }
+  };
+
+  const handleRunParseWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsKimiParseRunning(true);
+    setKimiParseResult('');
+    const loadingToastId = toast.loading('正在通过原有 Kimi 路径执行文档解析...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/parse-with-kimi`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setKimiParseResult(result || 'Kimi 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Kimi 文档解析完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 文档解析失败', { id: loadingToastId });
+      } else {
+        toast.error('Kimi 文档解析失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsKimiParseRunning(false);
+    }
+  };
+
+  const handleRunCompareWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsCursorCompareRunning(true);
+    setCursorCompareResult('');
+    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行文档比对...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/compare-with-cursor`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setCursorCompareResult(result || 'Cursor SDK 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Cursor SDK 文档比对完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 文档比对失败', { id: loadingToastId });
+      } else {
+        toast.error('Cursor SDK 文档比对失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsCursorCompareRunning(false);
+    }
+  };
+
+  const handleRunCompareWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsKimiCompareRunning(true);
+    setKimiCompareResult('');
+    const loadingToastId = toast.loading('正在通过原有 Kimi 路径执行文档比对...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/compare-with-kimi`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setKimiCompareResult(result || 'Kimi 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Kimi 文档比对完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 文档比对失败', { id: loadingToastId });
+      } else {
+        toast.error('Kimi 文档比对失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsKimiCompareRunning(false);
+    }
+  };
+
+  const handleRunExtractWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsCursorExtractRunning(true);
+    setCursorExtractResult('');
+    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行功能提取...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/extract-with-cursor`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setCursorExtractResult(result || 'Cursor SDK 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Cursor SDK 功能提取完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 功能提取失败', { id: loadingToastId });
+      } else {
+        toast.error('Cursor SDK 功能提取失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsCursorExtractRunning(false);
+    }
+  };
+
+  const handleRunExtractWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择至少一个有内容的输入产物');
+      return;
+    }
+
+    setIsKimiExtractRunning(true);
+    setKimiExtractResult('');
+    const loadingToastId = toast.loading('正在通过原有 Kimi 路径执行功能提取...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/extract-with-kimi`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setKimiExtractResult(result || 'Kimi 未返回文本结果');
+      appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
+      fetchDocuments(currentProductLineId);
+      toast.success('Kimi 功能提取完成', { id: loadingToastId });
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err)) {
+        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 功能提取失败', { id: loadingToastId });
+      } else {
+        toast.error('Kimi 功能提取失败', { id: loadingToastId });
+      }
+    } finally {
+      setIsKimiExtractRunning(false);
+    }
+  };
+
+  const getAvailableInputsForStep = (doc: DocumentItem | null, stepKey: WorkbenchStepKey) => {
+    const artifacts = getWorkbenchArtifacts(doc);
+    const parseResult = stringifyResult(getLatestTask(doc, 'parse')?.result);
+    const compareResult = stringifyResult(getLatestTask(doc, 'compare')?.result);
+    const extractResult = stringifyResult(getLatestTask(doc, 'extract')?.result);
+    const virtualInputs = [
+      { id: 'parse-latest', label: '最近一次文档解析结果', source: '步骤产物', preview: parseResult ? parseResult.slice(0, 180) : '暂无已保存的解析结果', fullContent: parseResult },
+      { id: 'compare-latest', label: '最近一次文档比对结果', source: '步骤产物', preview: compareResult ? compareResult.slice(0, 180) : '暂无已保存的比对结果', fullContent: compareResult },
+      { id: 'extract-latest', label: '最近一次功能提取结果', source: '步骤产物', preview: extractResult ? extractResult.slice(0, 180) : '暂无已保存的提取结果', fullContent: extractResult },
+    ];
+    if (stepKey === 'parse') return artifacts.filter(item => item.id === 'preprocessed-markdown');
+    if (stepKey === 'compare') return [...artifacts, virtualInputs[0]];
+    if (stepKey === 'extract') return [...artifacts, virtualInputs[0], virtualInputs[1]];
+    return [...artifacts, ...virtualInputs];
+  };
+
   const handleRetryStep = async (docId: string, step: string) => {
     try {
       const token = localStorage.getItem('token');
@@ -314,75 +674,6 @@ const Iterations: React.FC = () => {
     }
   };
 
-  const handleDownloadBaseline = async () => {
-    if (!currentProductLineId) return;
-    try {
-      const token = localStorage.getItem('token');
-      const response = await axios.get(`/api/product-lines/${currentProductLineId}/download`, {
-        headers: { Authorization: `Bearer ${token}` },
-        responseType: 'blob'
-      });
-
-      let filename = '基准文档.html';
-      const disposition = response.headers['content-disposition'];
-      if (disposition && disposition.indexOf('filename=') !== -1) {
-        const filenameRegex = /filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/;
-        const matches = filenameRegex.exec(disposition);
-        if (matches != null && matches[1]) {
-          filename = matches[1].replace(/['"]/g, '');
-          filename = decodeURIComponent(filename);
-        }
-      }
-
-      const url = window.URL.createObjectURL(new Blob([response.data]));
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', filename);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error(err);
-      toast.error('下载基准文档失败');
-    }
-  };
-
-  const handleGenerateBaseline = async () => {
-    if (!currentProductLineId || isGeneratingBaseline) return;
-
-    const loadingToastId = toast.loading('正在生成基线...');
-    setIsGeneratingBaseline(true);
-
-    try {
-      const token = localStorage.getItem('token');
-      const response = await axios.post(
-        `/api/product-lines/${currentProductLineId}/generate-baseline`,
-        {},
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-
-      if (response.data.success) {
-        const generatedContent = response.data.data?.content || '';
-        setCurrentPlData((prev) => prev ? { ...prev, currentMergedContent: generatedContent } : prev);
-        setEditContent(generatedContent);
-        await fetchProductLineDetail(currentProductLineId);
-        toast.success(response.data.message || '基线生成成功', { id: loadingToastId });
-        return;
-      }
-
-      toast.error('基线生成失败', { id: loadingToastId });
-    } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || '基线生成失败', { id: loadingToastId });
-      } else {
-        toast.error('基线生成失败', { id: loadingToastId });
-      }
-    } finally {
-      setIsGeneratingBaseline(false);
-    }
-  };
-
   return (
     <div className={styles.layout4}>
       <Sidebar />
@@ -391,17 +682,17 @@ const Iterations: React.FC = () => {
         <div className={styles.container8}>
           <div className={styles.container7}>
             <div className={styles.heading1}>
-              <p className={styles.text7}>迭代管理</p>
+              <p className={styles.text7}>历史文档处理</p>
             </div>
             <div className={styles.paragraph}>
               <p className={styles.text8}>
-                上传迭代需求文档并与当前合并基准版本比对，确保无逻辑冲突。
+                处理历史需求文档并与当前基线比对，识别冲突和差异，沉淀可复用功能知识。
               </p>
             </div>
           </div>
           <div className={styles.button2} onClick={() => setIsUploadModalOpen(true)}>
             <img src={iconUpload} className={styles.icon5} alt="Upload" />
-            <p className={styles.text9}>上传新需求文档</p>
+            <p className={styles.text9}>上传历史文档</p>
           </div>
         </div>
 
@@ -421,82 +712,6 @@ const Iterations: React.FC = () => {
         </div>
 
         <div className={styles.container18}>
-          {/* Left Card: Baseline */}
-          <div className={styles.card}>
-            <div className={styles.iterations}>
-              <div className={styles.heading2}>
-                <img src={iconBook} className={styles.icon6} alt="Book" />
-                <p className={styles.text13}>当前合并需求基准</p>
-              </div>
-              <div className={styles.container11}>
-                {currentPlData?.currentMergedContent && (
-                  <div className={styles.badge}>
-                    <p className={styles.text14}>最新基线</p>
-                  </div>
-                )}
-                <div className={styles.actionGroup}>
-                  <button
-                    type="button"
-                    className={styles.actionIconButton}
-                    onClick={handleGenerateBaseline}
-                    title={isGeneratingBaseline ? '正在生成基线' : '生成基线'}
-                    disabled={isGeneratingBaseline}
-                  >
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M14.4265 2.42653L13.5732 1.5732C13.4982 1.49741 13.4089 1.43725 13.3105 1.39619C13.2121 1.35513 13.1065 1.33398 12.9999 1.33398C12.8932 1.33398 12.7877 1.35513 12.6893 1.39619C12.5908 1.43725 12.5015 1.49741 12.4265 1.5732L1.5732 12.4265C1.49741 12.5015 1.43725 12.5908 1.39619 12.6893C1.35513 12.7877 1.33398 12.8932 1.33398 12.9999C1.33398 13.1065 1.35513 13.2121 1.39619 13.3105C1.43725 13.4089 1.49741 13.4982 1.5732 13.5732L2.42653 14.4265C2.50108 14.5031 2.59022 14.564 2.6887 14.6056C2.78717 14.6472 2.89298 14.6686 2.99987 14.6686C3.10676 14.6686 3.21256 14.6472 3.31104 14.6056C3.40951 14.564 3.49865 14.5031 3.5732 14.4265L14.4265 3.5732C14.5031 3.49865 14.564 3.40951 14.6056 3.31104C14.6472 3.21256 14.6686 3.10676 14.6686 2.99987C14.6686 2.89298 14.6472 2.78717 14.6056 2.6887C14.564 2.59022 14.5031 2.50108 14.4265 2.42653Z" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M9.3335 4.66699L11.3335 6.66699" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M3.3335 4V6.66667" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M12.6665 9.33301V11.9997" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M6.6665 1.33301V2.66634" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M4.66667 5.33301H2" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M14.0002 10.667H11.3335" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M7.33333 2H6" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.actionIconButton}
-                    onClick={handleDownloadBaseline}
-                    title="下载最新基线文档"
-                    disabled={!currentPlData?.currentMergedContent || isGeneratingBaseline}
-                  >
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
-                      <path d="M14 10V12.6667C14 13.0203 13.8595 13.3594 13.6095 13.6095C13.3594 13.8595 13.0203 14 12.6667 14H3.33333C2.97971 14 2.64057 13.8595 2.39052 13.6095C2.14048 13.3594 2 13.0203 2 12.6667V10" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M4.6665 6.66699L7.99984 10.0003L11.3332 6.66699" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                      <path d="M8 10V2" stroke="currentColor" strokeWidth="1.33333" strokeLinecap="round" strokeLinejoin="round"/>
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className={styles.actionIconButton}
-                    onClick={handleOpenEditor}
-                    title="编辑基线"
-                    disabled={isGeneratingBaseline}
-                  >
-                    <img src={iconEditBaseline} alt="Edit" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {currentPlData?.currentMergedContent ? (
-              <div className={styles.container12}>
-                {/* 使用 dangerouslySetInnerHTML 渲染富文本内容 */}
-                <div 
-                  className={styles.richTextContent}
-                  dangerouslySetInnerHTML={{ __html: currentPlData.currentMergedContent }} 
-                />
-              </div>
-            ) : (
-              <div className={styles.emptyState}>
-                <img src={iconEmptyBaseline} className={styles.icon7} alt="Empty" />
-                <p className={styles.text15}>当前产品线暂无合并的基准文档记录</p>
-                <p className={styles.text16}>上传文档处理成功后点击右上角生成、编辑按钮手动创建</p>
-              </div>
-            )}
-          </div>
-
-          {/* Right Card: Documents List */}
           <div className={styles.card2}>
             <div className={styles.heading22}>
               <img src={iconList} className={styles.icon2} alt="List" />
@@ -524,7 +739,7 @@ const Iterations: React.FC = () => {
                           </div>
                           <div className={styles.docInfo}>
                             <span className={styles.docName} title={doc.fileName}>{doc.fileName}</span>
-                            <span className={styles.docSub}>目标版本</span>
+                            <span className={styles.docSub}>历史文档</span>
                           </div>
                         </div>
                       </div>
@@ -551,7 +766,12 @@ const Iterations: React.FC = () => {
                               <span>已合并</span>
                             </div>
                           )}
-                          {(doc.status === 'processing' || doc.status === 'waiting') && (
+                          {doc.status === 'waiting_ai' && (
+                            <div className={styles.badgeProcessing} title="预处理完成，等待手动触发 AI 处理">
+                              <span>待执行 AI 处理</span>
+                            </div>
+                          )}
+                          {(doc.status === 'processing' || doc.status === 'waiting' || doc.status === 'preprocessing') && (
                             <div className={styles.badgeProcessing} title={getStepProgress(doc)}>
                               <span>{getStepProgress(doc)}</span>
                             </div>
@@ -568,6 +788,19 @@ const Iterations: React.FC = () => {
                       </div>
                       <div className={styles.col}>
                         <div className={styles.colActions}>
+                          <div className={styles.actionBtn} title="处理工作台" onClick={() => handleOpenWorkbench(doc)}>
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4f39f6" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 5h16"/><path d="M4 12h10"/><path d="M4 19h16"/><path d="M18 9l3 3-3 3"/></svg>
+                          </div>
+                          {doc.preprocessedMarkdown && (
+                            <div className={styles.actionBtn} title="查看 Markdown" onClick={() => handleViewMarkdown(doc)}>
+                              <img src={iconViewList} alt="View Markdown" />
+                            </div>
+                          )}
+                          {doc.status === 'waiting_ai' && (
+                            <div className={styles.actionBtn} title="开始 AI 处理" onClick={() => handleStartAiProcessing(doc)}>
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563eb" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 3l14 9-14 9V3z"/></svg>
+                            </div>
+                          )}
                           {doc.status === 'conflict' && (
                             <>
                               <div className={styles.actionBtn} onClick={() => {
@@ -592,7 +825,7 @@ const Iterations: React.FC = () => {
                               <img src={iconViewList} alt="View" />
                             </div>
                           )}
-                          {(doc.status === 'processing' || doc.status === 'waiting' || doc.status === 'failed' || doc.status === 'graph_processing' || doc.status === 'graph_failed') && (
+                          {(doc.status === 'processing' || doc.status === 'waiting' || doc.status === 'preprocessing' || doc.status === 'waiting_ai' || doc.status === 'failed' || doc.status === 'graph_processing' || doc.status === 'graph_failed') && (
                             <>
                               {(doc.status === 'failed' || doc.status === 'graph_failed') && doc.aiTasks && doc.aiTasks.length > 0 && (
                                 <div className={styles.actionBtn} title="重试失败步骤" onClick={() => handleRetryStep(doc.id, doc.aiTasks![doc.aiTasks!.length - 1].type)}>
@@ -634,40 +867,6 @@ const Iterations: React.FC = () => {
         </div>
       </div>
 
-      {/* Full Screen Editor Modal for Baseline */}
-      {isFullScreenEditModalOpen && (
-        <div className={styles.fullScreenModalOverlay}>
-          <div className={styles.fullScreenModalContent}>
-            <div className={styles.modalHeader}>
-              <div className={styles.modalTitle}>
-                <img src={iconEditBaseline} alt="Edit" style={{ width: 24, height: 24, marginRight: 8 }} />
-                <h3>编辑合并需求基准</h3>
-              </div>
-              <div className={styles.modalActions}>
-                <button className={styles.btnCancel} onClick={() => setIsFullScreenEditModalOpen(false)}>取消</button>
-                <button className={styles.btnSave} onClick={handleSaveBaseline}>保存基准</button>
-              </div>
-            </div>
-            <div className={styles.editorContainer}>
-              <Toolbar
-                editor={editor}
-                defaultConfig={{}}
-                mode="default"
-                style={{ borderBottom: '1px solid #ccc' }}
-              />
-              <Editor
-                defaultConfig={{ placeholder: '请输入内容...' }}
-                value={editContent}
-                onCreated={setEditor}
-                onChange={editor => setEditContent(editor.getHtml())}
-                mode="default"
-                style={{ height: 'calc(100vh - 150px)', overflowY: 'hidden' }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
-
       <ViewDocumentModal 
         isOpen={isViewModalOpen}
         onClose={() => {
@@ -708,6 +907,302 @@ const Iterations: React.FC = () => {
         onConfirm={handleDeleteDocument}
         isDeleting={isDeletingDoc}
       />
+      {isMarkdownModalOpen && selectedDoc && (
+        <div className={styles.fullScreenModalOverlay}>
+          <div className={styles.fullScreenModalContent}>
+            <div className={styles.modalHeader}>
+              <div className={styles.modalTitle}>
+                <img src={iconViewList} alt="Markdown" style={{ width: 24, height: 24, marginRight: 8 }} />
+                <h3>查看预处理 Markdown</h3>
+              </div>
+              <div className={styles.modalActions}>
+                <button
+                  className={styles.btnCancel}
+                  onClick={() => {
+                    setIsMarkdownModalOpen(false);
+                    setSelectedMarkdown('');
+                    setSelectedDoc(null);
+                  }}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+            <pre style={{ margin: 0, padding: 24, height: 'calc(100vh - 150px)', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#f8fafc', color: '#0f172a', fontSize: 13, lineHeight: 1.7 }}>
+              {selectedMarkdown || '暂无 Markdown 内容'}
+            </pre>
+          </div>
+        </div>
+      )}
+      {isWorkbenchOpen && selectedDoc && (
+        <div className={styles.workbenchOverlay} onClick={() => setIsWorkbenchOpen(false)}>
+          <div className={styles.workbenchPanel} onClick={e => e.stopPropagation()}>
+            <div className={styles.workbenchHeader}>
+              <div>
+                <p className={styles.workbenchEyebrow}>历史文档处理工作台</p>
+                <h3>{selectedDoc.fileName}</h3>
+                <p className={styles.workbenchSub}>
+                  当前阶段呈现处理步骤、输入来源和可观测结果；可独立执行关键处理动作。
+                </p>
+              </div>
+              <button
+                type="button"
+                className={styles.workbenchClose}
+                onClick={() => setIsWorkbenchOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+
+            <div className={styles.workbenchBody}>
+              <div className={styles.workbenchSteps}>
+                <div className={styles.workbenchDocCard}>
+                  <div className={styles.workbenchDocTitle}>文档上下文</div>
+                  <div className={styles.workbenchDocMeta}>项目：{selectedDoc.projectName || '-'}</div>
+                  <div className={styles.workbenchDocMeta}>JIRA：{selectedDoc.jiraNumbers?.join(', ') || '-'}</div>
+                  <div className={styles.workbenchDocMeta}>状态：{getStepProgress(selectedDoc)}</div>
+                </div>
+
+                {WORKBENCH_STEPS.map((step, index) => {
+                  const status = getWorkbenchStepStatus(selectedDoc, step);
+                  return (
+                    <button
+                      key={step.key}
+                      type="button"
+                      className={`${styles.workbenchStepCard} ${activeWorkbenchStep === step.key ? styles.workbenchStepActive : ''}`}
+                      onClick={() => setActiveWorkbenchStep(step.key)}
+                    >
+                      <span className={styles.stepIndex}>{index + 1}</span>
+                      <span className={styles.stepMain}>
+                        <strong>{step.title}</strong>
+                        <small>{step.desc}</small>
+                      </span>
+                      <span className={`${styles.stepStatus} ${getStatusClassName(status)}`}>{getStatusText(status)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className={styles.workbenchDetail}>
+                {(() => {
+                  const activeStep = WORKBENCH_STEPS.find(step => step.key === activeWorkbenchStep) || WORKBENCH_STEPS[0];
+                  const status = getWorkbenchStepStatus(selectedDoc, activeStep);
+                  const inputs = getAvailableInputsForStep(selectedDoc, activeStep.key);
+                  const selectedInputIds = selectedWorkbenchInputs[activeStep.key]?.length
+                    ? selectedWorkbenchInputs[activeStep.key]
+                    : [getDefaultArtifactIdForStep(activeStep.key)];
+                  const selectedInputs = inputs.filter(item => selectedInputIds.includes(item.id));
+                  const task = getLatestTask(selectedDoc, activeStep.taskType);
+                  const taskResult = stringifyResult(task?.result) || task?.error || '';
+                  const directArtifact = activeStep.key === 'parse'
+                    ? (cursorParseResult || kimiParseResult || taskResult)
+                    : activeStep.key === 'compare'
+                      ? (cursorCompareResult || kimiCompareResult || taskResult)
+                      : activeStep.key === 'extract'
+                        ? (cursorExtractResult || kimiExtractResult || taskResult)
+                        : taskResult;
+                  const combinedPreview = selectedInputs.length > 0
+                    ? selectedInputs.map((input, index) => `${index + 1}. ${input.label}（${input.source}）\n${input.preview || '暂无预览'}`).join('\n\n')
+                    : '该步骤暂未找到可选择的输入产物。';
+                  const selectedInputCharCount = selectedInputs.reduce((sum, input) => sum + (input.fullContent?.length || 0), 0);
+                  const selectedInputSourceText = selectedInputs.length > 0
+                    ? selectedInputs.map(input => `${input.label}（${input.source}）`).join('、')
+                    : '无';
+
+                  return (
+                    <>
+                      <div className={styles.workbenchSectionHeader}>
+                        <div>
+                          <p className={styles.workbenchEyebrow}>当前步骤</p>
+                          <h4>{activeStep.title}</h4>
+                          <p>{activeStep.desc}</p>
+                        </div>
+                        <span className={`${styles.stepStatus} ${getStatusClassName(status)}`}>{getStatusText(status)}</span>
+                      </div>
+
+                      <div className={styles.workbenchGrid}>
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>输入来源选择</div>
+                          <select
+                            multiple
+                            value={selectedInputIds}
+                            onChange={event => {
+                              const values = Array.from(event.target.selectedOptions).map(option => option.value);
+                              setSelectedWorkbenchInputs(prev => ({
+                                ...prev,
+                                [activeStep.key]: values.length > 0 ? values : [getDefaultArtifactIdForStep(activeStep.key)],
+                              }));
+                            }}
+                          >
+                            {inputs.map(input => (
+                              <option key={input.id} value={input.id}>
+                                {input.label}
+                              </option>
+                            ))}
+                          </select>
+                          <div className={styles.inputPreview}>
+                            <strong>已组合 {selectedInputs.length} 个输入产物</strong>
+                            <span>实际发送字符数：{selectedInputCharCount.toLocaleString()}</span>
+                            <span>输入来源：{selectedInputSourceText}</span>
+                            <p>{combinedPreview}</p>
+                          </div>
+                        </div>
+
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>执行动作</div>
+                          {activeStep.key === 'parse' && (
+                            <div className={styles.parseActionGroup}>
+                              <button
+                                type="button"
+                                className={styles.primaryRunButton}
+                                onClick={() => handleRunParseWithCursor(selectedDoc, selectedInputs)}
+                                disabled={isCursorParseRunning || isKimiParseRunning}
+                              >
+                                {isCursorParseRunning ? 'Cursor SDK 解析中...' : '用 Cursor SDK 执行文档解析'}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.secondaryRunButton}
+                                onClick={() => handleRunParseWithKimi(selectedDoc, selectedInputs)}
+                                disabled={isCursorParseRunning || isKimiParseRunning}
+                              >
+                                {isKimiParseRunning ? 'Kimi 解析中...' : '用原有 Kimi 路径解析'}
+                              </button>
+                            </div>
+                          )}
+                          {activeStep.key === 'compare' && (
+                            <div className={styles.parseActionGroup}>
+                              <button
+                                type="button"
+                                className={styles.primaryRunButton}
+                                onClick={() => handleRunCompareWithCursor(selectedDoc, selectedInputs)}
+                                disabled={isCursorCompareRunning || isKimiCompareRunning}
+                              >
+                                {isCursorCompareRunning ? 'Cursor SDK 比对中...' : '用 Cursor SDK 执行文档比对'}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.secondaryRunButton}
+                                onClick={() => handleRunCompareWithKimi(selectedDoc, selectedInputs)}
+                                disabled={isCursorCompareRunning || isKimiCompareRunning}
+                              >
+                                {isKimiCompareRunning ? 'Kimi 比对中...' : '用原有 Kimi 路径比对'}
+                              </button>
+                            </div>
+                          )}
+                          {activeStep.key === 'extract' && (
+                            <div className={styles.parseActionGroup}>
+                              <button
+                                type="button"
+                                className={styles.primaryRunButton}
+                                onClick={() => handleRunExtractWithCursor(selectedDoc, selectedInputs)}
+                                disabled={isCursorExtractRunning || isKimiExtractRunning}
+                              >
+                                {isCursorExtractRunning ? 'Cursor SDK 提取中...' : '用 Cursor SDK 执行功能提取'}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.secondaryRunButton}
+                                onClick={() => handleRunExtractWithKimi(selectedDoc, selectedInputs)}
+                                disabled={isCursorExtractRunning || isKimiExtractRunning}
+                              >
+                                {isKimiExtractRunning ? 'Kimi 提取中...' : '用原有 Kimi 路径提取'}
+                              </button>
+                            </div>
+                          )}
+                          {activeStep !== undefined && !['parse', 'compare', 'extract'].includes(activeStep.key) && selectedDoc.status === 'waiting_ai' && (
+                            <button type="button" className={styles.primaryRunButton} onClick={() => handleStartAiProcessing(selectedDoc)}>
+                              开始原有 AI 流水线
+                            </button>
+                          )}
+                          {!['parse', 'compare', 'extract'].includes(activeStep.key) && selectedDoc.status !== 'waiting_ai' && (
+                            <button type="button" className={styles.secondaryRunButton} disabled>
+                              独立执行接口待接入
+                            </button>
+                          )}
+                          <p className={styles.actionHint}>
+                            {activeStep.key === 'parse'
+                              ? '两条解析链路都只做工作台试验，返回结果暂不写入正式流水线。'
+                              : activeStep.key === 'compare'
+                                ? '两条比对链路都会保存为版本比对步骤产物，可继续作为后续步骤输入。'
+                                : activeStep.key === 'extract'
+                                  ? '两条提取链路都会保存为功能提取步骤产物，可继续作为后续步骤输入。'
+                                  : '当前阶段不改后端逻辑；后续会把这里替换为“只执行当前步骤”的接口。'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {activeStep.key === 'parse' ? (
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>解析链路对比</div>
+                          <div className={styles.parseResultGrid}>
+                            <div>
+                              <div className={styles.resultTitle}>原有 Kimi 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {kimiParseResult || '尚未执行 Kimi 解析。'}
+                              </pre>
+                            </div>
+                            <div>
+                              <div className={styles.resultTitle}>Cursor SDK 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {cursorParseResult || '尚未执行 Cursor SDK 解析。'}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      ) : activeStep.key === 'compare' ? (
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>版本比对链路对比</div>
+                          <div className={styles.parseResultGrid}>
+                            <div>
+                              <div className={styles.resultTitle}>原有 Kimi 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {kimiCompareResult || '尚未执行 Kimi 版本比对。'}
+                              </pre>
+                            </div>
+                            <div>
+                              <div className={styles.resultTitle}>Cursor SDK 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {cursorCompareResult || '尚未执行 Cursor SDK 版本比对。'}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      ) : activeStep.key === 'extract' ? (
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>功能提取链路对比</div>
+                          <div className={styles.parseResultGrid}>
+                            <div>
+                              <div className={styles.resultTitle}>原有 Kimi 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {kimiExtractResult || '尚未执行 Kimi 功能提取。'}
+                              </pre>
+                            </div>
+                            <div>
+                              <div className={styles.resultTitle}>Cursor SDK 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {cursorExtractResult || '尚未执行 Cursor SDK 功能提取。'}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>本步骤可观测结果</div>
+                          <pre className={styles.resultPreview}>
+                            {directArtifact || '暂无可直接展示的结果。当前步骤如果已经执行但未展示完整结果，说明后端列表接口还没有返回该步骤产物。'}
+                          </pre>
+                        </div>
+                      )}
+
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

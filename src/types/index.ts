@@ -150,6 +150,17 @@ export interface FeatureNode {
   children: FeatureNode[]
   histories: FeatureHistoryItem[]
   images?: string[]
+  contentBlocks?: FeatureContentBlockItem[]
+}
+
+export interface FeatureContentBlockItem {
+  id: string
+  type: 'overview' | 'screenshot' | 'rule' | 'field' | 'api'
+  title?: string | null
+  content: string
+  metadata?: unknown
+  sourceDocId?: string | null
+  order: number
 }
 
 export interface FeatureHistoryItem {

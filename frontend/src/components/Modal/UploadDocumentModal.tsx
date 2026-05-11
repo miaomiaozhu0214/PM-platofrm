@@ -81,7 +81,7 @@ const UploadDocumentModal: React.FC<UploadDocumentModalProps> = ({
 
   const handleSubmit = async () => {
     if (!productLineId) return toast.error('请选择所属产品线');
-    if (!file) return toast.error('请上传需求文档');
+    if (!file) return toast.error('请上传历史文档');
     if (!projectName.trim()) return toast.error('请输入项目名称');
     if (!jiraNumbers.trim()) return toast.error('请输入JIRA号');
     if (!summary.trim()) return toast.error('请输入核心内容描述');
@@ -106,7 +106,7 @@ const UploadDocumentModal: React.FC<UploadDocumentModalProps> = ({
       });
 
       if (res.data.success) {
-        toast.success('文档保存成功，开始比对');
+        toast.success('文档保存成功，开始处理');
         onSuccess();
         onClose();
       }
@@ -131,10 +131,10 @@ const UploadDocumentModal: React.FC<UploadDocumentModalProps> = ({
               <div className={styles.titleIcon}>
                 <img src={iconUploadModal} alt="Upload" />
               </div>
-              <h2 className={styles.title}>上传需求文档进行比对</h2>
+              <h2 className={styles.title}>上传历史文档进行处理</h2>
             </div>
             <p className={styles.subtitle}>
-              上传后系统将通过 Kimi K2.5 模型与该产品线当前合并版本进行冲突比对
+              上传后系统将通过 Kimi K2.5 模型与该产品线当前基线进行冲突比对
             </p>
           </div>
           <div className={styles.closeButton} onClick={onClose}>

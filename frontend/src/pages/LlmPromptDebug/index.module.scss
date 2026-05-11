@@ -1,0 +1,183 @@
+* {
+  box-sizing: border-box;
+}
+
+p,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  margin: 0;
+  padding: 0;
+}
+
+.frame {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  background: #ffffff;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.layout4 {
+  display: flex;
+  flex-shrink: 0;
+  align-items: flex-start;
+  align-self: stretch;
+  background: #f8fafc;
+  height: 100%;
+  overflow: hidden;
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 32px 71px 32px;
+  height: 100%;
+  flex-grow: 1;
+  row-gap: 16px;
+  overflow-y: auto;
+  background-image: linear-gradient(124.28deg, #eef2ff4d 0%, #ffffff 50%, #faf5ff33 100%);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  justify-content: space-between;
+}
+
+.titleBlock {
+  display: flex;
+  flex-direction: column;
+  row-gap: 4px;
+}
+
+.title {
+  line-height: 32px;
+  letter-spacing: -0.6px;
+  color: #0f172b;
+  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.subtitle {
+  line-height: 20px;
+  color: #62748e;
+  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+  font-size: 14px;
+}
+
+.card {
+  align-self: stretch;
+  border: 1px solid #f1f5f9;
+  border-radius: 16px;
+  box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+  background: #ffffff;
+  padding: 16px;
+}
+
+.rowGrid {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 12px;
+  align-items: center;
+}
+
+.label {
+  color: #314158;
+  font-size: 14px;
+  font-weight: 500;
+  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+}
+
+.input {
+  border: 1px solid #e2e8f0;
+  border-radius: 14px;
+  background: #f8fafc;
+  padding: 10px 12px;
+  height: 42px;
+  outline: none;
+  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+  font-size: 14px;
+  color: #0f172b;
+}
+
+.actions {
+  display: flex;
+  gap: 12px;
+}
+
+.primaryBtn {
+  border: none;
+  border-radius: 14px;
+  box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
+  background: #4f39f6;
+  padding: 10px 20px;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.secondaryBtn {
+  border: none;
+  border-radius: 14px;
+  background: #f1f5f9;
+  padding: 10px 20px;
+  color: #45556c;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.errorBox {
+  align-self: stretch;
+  background: #fff2f0;
+  border: 1px solid #ffccc7;
+  padding: 12px;
+  border-radius: 12px;
+  color: #a8071a;
+  font-size: 14px;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.th,
+.td {
+  text-align: left;
+  padding: 10px 8px;
+  border-bottom: 1px solid #f3f3f3;
+  font-size: 14px;
+  color: #0f172b;
+}
+
+.th {
+  color: #314158;
+  border-bottom: 1px solid #eee;
+}
+
+
+.monoPre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 45vh;
+  overflow: auto;
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 12px;
+  border-radius: 10px;
+  margin-top: 8px;
+}

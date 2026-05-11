@@ -22,7 +22,7 @@ async function main() {
   console.log('Logging in...');
   const loginRes = await axios.post('http://localhost:3000/api/auth/login', {
     username: 'admin',
-    password: 'Admin@123456'
+    password: '123456'
   });
   const token = loginRes.data.data.token;
 

@@ -1,0 +1,10 @@
+# 转换效果优先的依赖（走 PyPI 安装）。
+# 如需更极致的 DOCX/LaTeX/表格转换，可再引入 pandoc/LibreOffice（系统安装）。
+python-docx
+mammoth
+Pillow
+pymupdf
+python-pptx
+openpyxl
+pandas
+tabulate

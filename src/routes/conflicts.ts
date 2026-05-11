@@ -179,7 +179,7 @@ router.put('/:id/items/:itemId/resolve', async (req: Request, res: Response) => 
 
   if (remaining === 0) {
     // 所有条目已解决，触发合并流程
-    await triggerPostConflictMerge(req.params.id, order.productLineId, order.docId)
+    await triggerPostConflictMerge(req.params.id, order.productLineId, order.docId, req.user?.userId)
   }
 
   res.json({
@@ -195,6 +195,7 @@ async function triggerPostConflictMerge(
   conflictId: string,
   productLineId: string,
   docId: string,
+  actorUserId?: string,
 ) {
   // 先在主线程中执行状态更新和推送（避免异步回调导致前端延迟）
   await prisma.$transaction([
@@ -291,7 +292,19 @@ async function triggerPostConflictMerge(
         docId,
         conflictItems: manualResolutions,
       })
-      await runStep4AndFinalize(docId, productLineId, step4Input, coveredFeatures)
+      const actor = actorUserId
+        ? await prisma.user.findUnique({ where: { id: actorUserId }, select: { username: true } })
+        : null
+      await runStep4AndFinalize(docId, productLineId, step4Input, coveredFeatures, undefined, undefined, {
+        profile: 'job',
+        storeMode: 'preview',
+        injectHistory: false,
+        debugActorUserId: actorUserId ?? 'system',
+        debugActorUsername: actor?.username ?? '冲突解决后台流程',
+        debugSource: 'document-conflict',
+        debugProductLineId: productLineId,
+        debugDocumentId: docId,
+      })
 
       // 再次推送 WebSocket 通知前端彻底完成
       io?.to(`productLine:${productLineId}`).emit('documentStatusUpdate', {

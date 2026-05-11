@@ -176,18 +176,28 @@ export async function persistManualConflictKnowledge(params: {
 
 export async function getCurrentKnowledgeSnapshot(productLineId: string) {
   const prismaAny = prisma as any
-  return prismaAny.currentKnowledgeState.findMany({
-    where: { productLineId },
-    include: {
-      chunk: {
-        include: {
-          images: true,
-          document: { select: { id: true, fileName: true } },
+  try {
+    return await prismaAny.currentKnowledgeState.findMany({
+      where: { productLineId },
+      include: {
+        chunk: {
+          include: {
+            images: true,
+            document: { select: { id: true, fileName: true } },
+          },
         },
       },
-    },
-    orderBy: { updatedAt: 'asc' },
-  })
+      orderBy: { updatedAt: 'asc' },
+    })
+  } catch (err) {
+    // 某些环境/分支可能未创建 current_knowledge_states（历史遗留）。
+    // 对于检索/比对链路：缺快照时直接降级为“无证据”，避免全链路 500。
+    const msg = String(err)
+    if (msg.includes('current_knowledge_states') && msg.includes('does not exist')) {
+      return []
+    }
+    throw err
+  }
 }
 
 function splitToKeywords(input: string): string[] {
@@ -360,18 +370,28 @@ export async function searchKnowledge(params: { productLineId: string; question:
     .sort((a: any, b: any) => b.score - a.score)
     .slice(0, 8)
   const prismaAny = prisma as any
-  const facts = await prismaAny.knowledgeFact.findMany({
-    where: {
-      productLineId: params.productLineId,
-      OR: keywords.map((kw) => ({
-        OR: [
-          { subject: { contains: kw, mode: 'insensitive' } },
-          { object: { contains: kw, mode: 'insensitive' } },
-        ],
-      })),
-    },
-    take: 20,
-    orderBy: { createdAt: 'desc' },
-  })
+  let facts: any[] = []
+  try {
+    facts = await prismaAny.knowledgeFact.findMany({
+      where: {
+        productLineId: params.productLineId,
+        OR: keywords.map((kw) => ({
+          OR: [
+            { subject: { contains: kw, mode: 'insensitive' } },
+            { object: { contains: kw, mode: 'insensitive' } },
+          ],
+        })),
+      },
+      take: 20,
+      orderBy: { createdAt: 'desc' },
+    })
+  } catch (err) {
+    const msg = String(err)
+    if (msg.includes('knowledge_facts') && msg.includes('does not exist')) {
+      facts = []
+    } else {
+      throw err
+    }
+  }
   return { matchedChunks, facts }
 }

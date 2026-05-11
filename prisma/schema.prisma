@@ -38,10 +38,28 @@ model User {
 
 // ─── 产品线 ────────────────────────────────────────────────────────────────
 
+enum ProductLineType {
+  face_to_customer // 面客产品
+  internal         // 内部产品
+  public_service   // 公共服务
+  design_spec      // 设计规范
+}
+
+enum ProductLinePlatform {
+  yunlian_front     // 云链前台
+  yunzu_front       // 云租前台
+  middle_platform   // 中台
+  yunlian_back      // 云链后台
+  yunzu_back        // 云租后台
+  lianxin           // 链信
+}
+
 model ProductLine {
   id                   String    @id @default(uuid())
   name                 String    @unique @db.VarChar(100)
   owners               String[]  // 产品负责人姓名列表
+  type                 ProductLineType @default(face_to_customer)
+  platforms            ProductLinePlatform[] @default([yunlian_front])
   description          String?   @db.Text
   currentMergedContent String?   @db.Text // 当前产品线基线文档 HTML，可来自自动合并、人工编辑或知识快照生成
   version              Int       @default(0) // 基线版本号，每次成功更新基线时递增
@@ -57,15 +75,23 @@ model ProductLine {
   knowledgeChunks KnowledgeChunk[]
   knowledgeFacts  KnowledgeFact[]
   knowledgeStates CurrentKnowledgeState[]
+  changeProposals ChangeProposal[]
 
   @@map("product_lines")
 }
 
 // ─── 用户-产品线关联 ────────────────────────────────────────────────────────
 
+enum ProductLineMemberRole {
+  owner       // 产品线负责人：可编辑、可删除
+  participant // 产品线参与者：可编辑、不可删除
+  viewer      // 普通可见成员：仅可查看
+}
+
 model UserProductLine {
   userId        String @map("user_id")
   productLineId String @map("product_line_id")
+  role          ProductLineMemberRole @default(viewer)
 
   user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
   productLine ProductLine @relation(fields: [productLineId], references: [id], onDelete: Cascade)
@@ -79,6 +105,8 @@ model UserProductLine {
 enum DocumentStatus {
   waiting           // 等待执行（已上传完成，在产品线队列中等待）
   pending_execution // 兼容历史状态，语义等同等待执行
+  preprocessing     // 正在将原始文档转换为 Markdown 并提取资源
+  waiting_ai        // 预处理完成，等待用户手动触发 AI 流水线
   processing        // 正在执行解析、比对、合并或功能提取阶段
   conflict          // 已检测到冲突，等待人工审核
   success           // 文档处理与图谱提取均已完成
@@ -100,6 +128,9 @@ model Document {
   status        DocumentStatus @default(waiting)
   summary       String?        @db.VarChar(500)    // AI 提取摘要 ≤100字
   parsedContent String?        @db.Text @map("parsed_content")  // AI 解析后的文本内容
+  preprocessedMarkdown String?  @db.Text @map("preprocessed_markdown")
+  preprocessStatus String?      @map("preprocess_status")
+  preprocessError   String?     @db.Text @map("preprocess_error")
   errorMessage  String?        @map("error_message")
   retryCount    Int            @default(0) @map("retry_count")
   queuePosition Int?           @map("queue_position")  // 在产品线队列中的位置（null=当前处理中）
@@ -129,6 +160,14 @@ enum FeatureStatus {
   unchanged
 }
 
+enum FeatureContentBlockType {
+  overview    // 概述
+  screenshot  // 效果图
+  rule        // 规则说明
+  field       // 字段清单
+  api         // 接口
+}
+
 model Feature {
   id            String        @id @default(uuid())
   productLineId String        @map("product_line_id")
@@ -145,8 +184,27 @@ model Feature {
   parent      Feature?         @relation("FeatureChildren", fields: [parentId], references: [id])
   children    Feature[]        @relation("FeatureChildren")
   histories   FeatureHistory[]
+  contentBlocks FeatureContentBlock[]
 
   @@map("features")
+}
+
+model FeatureContentBlock {
+  id          String                  @id @default(uuid())
+  featureId   String                  @map("feature_id")
+  type        FeatureContentBlockType
+  title       String?                 @db.VarChar(200)
+  content     String                  @db.Text
+  metadata    Json?
+  sourceDocId String?                 @map("source_doc_id")
+  order       Int                     @default(0)
+  createdAt   DateTime                @default(now()) @map("created_at")
+  updatedAt   DateTime                @updatedAt @map("updated_at")
+
+  feature Feature @relation(fields: [featureId], references: [id], onDelete: Cascade)
+
+  @@index([featureId, type, order])
+  @@map("feature_content_blocks")
 }
 
 model FeatureHistory {
@@ -313,4 +371,142 @@ model KnowledgeFact {
   @@index([productLineId, factKey])
   @@index([docId])
   @@map("knowledge_facts")
+}
+
+// ─── 平台参数配置（管理员）────────────────────────────────────────────────────
+
+model PlatformSetting {
+  key        String   @id @db.VarChar(200)
+  value      String   @db.Text // 非敏感：明文；敏感：密文（AES-GCM）
+  isSecret   Boolean  @default(false) @map("is_secret")
+  updatedBy  String?  @map("updated_by") // User.id
+  updatedAt  DateTime @updatedAt @map("updated_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([isSecret])
+  @@map("platform_settings")
+}
+
+// ─── 提示词模板配置（管理员，可在平台参数页维护）──────────────────────────────
+
+model PromptTemplate {
+  key            String   @id @db.VarChar(200)
+  name           String   @db.VarChar(200)
+  category       String   @db.VarChar(80)
+  description    String?  @db.Text
+  content        String   @db.Text
+  defaultContent String   @map("default_content") @db.Text
+  variables      String[] @default([])
+  enabled        Boolean  @default(true)
+  version        Int      @default(1)
+  updatedBy      String?  @map("updated_by")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@index([category])
+  @@index([enabled])
+  @@map("prompt_templates")
+}
+
+// ─── LLM 提示词日志（管理员，建议仅开发/排查期开启写入）────────────────────
+
+model LlmPromptDebugLog {
+  id               String   @id @default(uuid())
+  actorUserId      String   @map("actor_user_id") @db.VarChar(64)
+  actorUsername    String?  @map("actor_username") @db.VarChar(100)
+  source           String   @db.VarChar(120)
+  trigger          String   @db.VarChar(200)
+  productLineId    String?  @map("product_line_id")
+  documentId       String?  @map("document_id")
+  chatSessionId    String?  @map("chat_session_id")
+  model            String   @db.VarChar(120)
+  temperature      Float?
+  requestCharCount Int      @map("request_char_count")
+  systemPrompt     String   @map("system_prompt") @db.Text
+  userContent      String   @map("user_content") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([source, createdAt])
+  @@index([trigger, createdAt])
+  @@map("llm_prompt_debug_logs")
+}
+
+// ─── 变更提案（用于聊天产出代码变更，不直接落 Git）────────────────────────────
+
+enum ChangeProposalStatus {
+  draft
+  validated
+  approved
+  applied
+  rejected
+}
+
+model ChangeProposal {
+  id            String               @id @default(uuid())
+  productLineId String               @map("product_line_id")
+  title         String               @db.VarChar(200)
+  rationale     String?              @db.Text
+  status        ChangeProposalStatus @default(draft)
+  validationReport String?           @map("validation_report") @db.Text // JSON
+  createdAt     DateTime             @default(now()) @map("created_at")
+  updatedAt     DateTime             @updatedAt @map("updated_at")
+
+  productLine   ProductLine          @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+  files         ChangeProposalFile[]
+
+  @@index([productLineId, createdAt])
+  @@map("change_proposals")
+}
+
+model ChangeProposalFile {
+  id          String         @id @default(uuid())
+  proposalId  String         @map("proposal_id")
+  path        String         @db.VarChar(500)
+  action      String         @db.VarChar(20) // add | update | delete
+  content     String?        @db.Text
+  createdAt   DateTime       @default(now()) @map("created_at")
+
+  proposal    ChangeProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId])
+  @@map("change_proposal_files")
+}
+
+// ─── 会话与上下文压缩（底层能力演示）──────────────────────────────────────────
+
+model ChatSession {
+  id            String     @id @default(uuid())
+  userId        String     @map("user_id")
+  productLineId String?    @map("product_line_id")
+  title         String?    @db.VarChar(200)
+  status        String     @default("active") @db.VarChar(40) // active|archived
+  summary       String?    @db.Text // 会话长期摘要（compaction 产物）
+  messageCount  Int        @default(0) @map("message_count")
+  charCount     Int        @default(0) @map("char_count")
+  compactedUntil DateTime? @map("compacted_until") // 被压缩到哪个时间点（含）
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+
+  messages      ChatMessage[]
+
+  @@index([userId, createdAt])
+  @@index([productLineId, createdAt])
+  @@map("chat_sessions")
+}
+
+model ChatMessage {
+  id         String    @id @default(uuid())
+  sessionId  String    @map("session_id")
+  role       String    @db.VarChar(20) // user|assistant|tool|system
+  content    String    @db.Text
+  isCompacted Boolean  @default(false) @map("is_compacted")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  session    ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@map("chat_messages")
 }

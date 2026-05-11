@@ -51,7 +51,7 @@ import { DocumentStatus, AiTaskType, AiTaskStatus, FeatureStatus, FeatureType } 
 import { writeOntologyToNeo4j, getRelatedEntities, clearProductLineGraph, getAllEntitiesSummary } from '../utils/neo4j'
 import {
   parseDocumentContent,
-  compareDocuments,
+  compareDocumentsWithCursor,
   extractFeatureChanges,
   getFileContent,
   extractGraphTriplets
@@ -59,6 +59,7 @@ import {
 import { buildFeatureTreeSummary, extractHtmlChunks, filterRelevantChunks, reconstructHtml, extractRichHtmlFromBuffer } from '../utils/documentParser'
 import { io } from '../index'
 import type { ParseResult, CompareResult, DifferenceDto } from '../types'
+import type { LlmSessionOptions } from '../services/llmSessionAdapter.service'
 import { marked } from 'marked'
 import fs from 'fs'
 import path from 'path'
@@ -110,7 +111,7 @@ export function getProductLineQueueName(productLineId: string): string {
 export interface DocumentJobData {
   docId: string
   productLineId: string
-  fileId: string // Kimi Files API file_id
+  fileId: string | null // Kimi Files API file_id，预处理 Markdown 流程可为空
   fileType: 'docx' | 'pdf' | 'md' | 'html'
 }
 
@@ -402,15 +403,16 @@ export async function executeCompareWithFallback(params: {
   productLineId: string
   baselineContent: string
   parseResult: ParseResult
+  session?: LlmSessionOptions
 }): Promise<{ compareResult: CompareResult; step4BaselineReference: string }> {
-  const { productLineId, baselineContent, parseResult } = params
+  const { productLineId, baselineContent, parseResult, session } = params
   const relatedEntities = await fetchRelatedEntitiesForCompare(productLineId, parseResult.coveredFeatures)
 
   if (baselineContent.trim()) {
     const originalChunks = extractHtmlChunks(baselineContent)
     const { relevantIndices } = filterRelevantChunks(originalChunks, parseResult.coveredFeatures, relatedEntities)
     logger.info(`[Job] 切片优化: 原文档共 ${originalChunks.length} 块，结合图谱知识提取相关 ${relevantIndices.length} 块准备用于后续比对和合并。`)
-    const compareResult = await compareDocuments({
+    const compareResult = await compareDocumentsWithCursor({
       baselineContent,
       targetContent: parseResult.content,
       parseResult,
@@ -424,6 +426,7 @@ export async function executeCompareWithFallback(params: {
         graphHintCount: relatedEntities.length,
         usedFallback: false,
       },
+      session,
     })
     return { compareResult, step4BaselineReference: baselineContent }
   }
@@ -467,7 +470,7 @@ export async function executeCompareWithFallback(params: {
   if (weakEvidence) manualReasons.push('命中知识分片不足，当前结论为低置信结果')
   if (knowledgeContext.riskSignals.length > 0) manualReasons.push(`涉及高风险关键词：${knowledgeContext.riskSignals.join('、')}`)
 
-  const compareResult = await compareDocuments({
+  const compareResult = await compareDocumentsWithCursor({
     knowledgeChunks: knowledgeContext.chunks,
     targetContent: parseResult.content,
     parseResult,
@@ -477,6 +480,7 @@ export async function executeCompareWithFallback(params: {
     requiresManualReview,
     manualReviewReason: manualReasons.join('；') || undefined,
     evidenceSummary,
+    session,
   })
   const step4BaselineReference = knowledgeContext.chunks
     .map((chunk) => `<h3>${chunk.title || '历史知识片段'}</h3>${chunk.content}`)
@@ -509,7 +513,7 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
     where: {
       productLineId,
       createdAt: { lt: currentDocCheck?.createdAt },
-      status: { in: [DocumentStatus.waiting, DocumentStatus.processing, DocumentStatus.graph_processing, DocumentStatus.conflict] }
+      status: { in: [DocumentStatus.waiting, DocumentStatus.waiting_ai, DocumentStatus.processing, DocumentStatus.graph_processing, DocumentStatus.conflict] }
     }
   })
   
@@ -549,7 +553,9 @@ async function processDocument(job: Job<DocumentJobData>): Promise<void> {
     // If summary is already populated (from early parse step in upload), we skip full parsing to save time/tokens
     // Or we could parse it again but just not overwrite it if the frontend already confirmed it.
     // For simplicity, we re-parse to get coveredFeatures
-    const rawText = await getFileContent(fileId)
+    const rawText = currentDocCheck?.preprocessedMarkdown?.trim()
+      || currentDocCheck?.parsedContent?.trim()
+      || (fileId ? await getFileContent(fileId) : '')
     if (!rawText || rawText.trim().length < 50) throw new Error('文档内容为空或过短，无法解析')
     parseResult = await runWithRetry(
       productLineId, docId, AiTaskType.parse, parseTask.id,
@@ -757,6 +763,7 @@ export async function runStep4AndFinalize(
   coveredFeatures: string[],
   existingTaskId?: string,
   knowledgeSourceContent?: string,
+  session?: LlmSessionOptions,
 ): Promise<void> {
   const extractTaskId = existingTaskId ?? (await createAiTask(docId, AiTaskType.extract)).id
   emitProgress(productLineId, docId, AiTaskType.extract, 'started', extractTaskId)
@@ -770,7 +777,7 @@ export async function runStep4AndFinalize(
 
     const extractResult = await runWithRetry(
       productLineId, docId, AiTaskType.extract, extractTaskId,
-      () => extractFeatureChanges(step4Content, featureTreeSummary, coveredFeatures),
+      () => extractFeatureChanges(step4Content, featureTreeSummary, coveredFeatures, session),
       (err) => ({
         step:            'extract',
         mergedSnippet:   step4Content.slice(0, 20_000),
@@ -991,7 +998,13 @@ export async function closeAllWorkers(): Promise<void> {
 }
 
 
-export async function runStep5AndFinalize(docId: string, productLineId: string, mergedContent: string, existingTaskId?: string) {
+export async function runStep5AndFinalize(
+  docId: string,
+  productLineId: string,
+  mergedContent: string,
+  existingTaskId?: string,
+  session?: LlmSessionOptions,
+) {
   const graphTaskId = existingTaskId ?? (await createAiTask(docId, AiTaskType.graph)).id
   emitProgress(productLineId, docId, AiTaskType.graph, 'started', graphTaskId)
 
@@ -1011,7 +1024,7 @@ export async function runStep5AndFinalize(docId: string, productLineId: string, 
 
     const graphResult = await runWithRetry(
       productLineId, docId, AiTaskType.graph, graphTaskId,
-      () => extractGraphTriplets(mergedContent, knownEntitiesText),
+      () => extractGraphTriplets(mergedContent, knownEntitiesText, session),
       (err) => ({
         step: 'graph',
         errorMsg: String(err),

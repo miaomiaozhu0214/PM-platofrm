@@ -20,11 +20,21 @@ export async function authenticate(req: AuthRequest, _res: Response, next: NextF
     // 检查用户状态
     const user = await prisma.user.findUnique({
       where: { id: payload.userId },
-      select: { status: true }
+      select: { status: true, role: true }
     })
 
     if (!user || user.status === UserStatus.disabled) {
       return next(new UnauthorizedError('账号已被禁用或不存在'))
+    }
+
+    // 刷新产品线权限（避免 JWT 内 productLineIds 过期导致新产品线不可见）
+    // 当前产品权限主要用于 requireProductLineAccess；该查询量在本项目规模内可接受。
+    if (user.role !== UserRole.admin) {
+      const links = await prisma.userProductLine.findMany({
+        where: { userId: payload.userId },
+        select: { productLineId: true },
+      })
+      req.user.productLineIds = links.map((l) => l.productLineId)
     }
 
     next()

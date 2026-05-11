@@ -34,7 +34,7 @@ async function runRealDocTest() {
     // 1. Login
     const loginRes = await axios.post(`${API_BASE}/auth/login`, {
       username: 'admin',
-      password: 'Admin@123456'
+      password: '123456'
     });
     adminToken = loginRes.data.data.token;
     logStep('Login', true, 'Logged in as Admin');

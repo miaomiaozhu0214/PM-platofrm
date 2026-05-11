@@ -111,11 +111,11 @@ const EditDocumentModal: React.FC<EditDocumentModalProps> = ({
           <div className={styles.container14}>
             <div className={styles.heading22}>
               <img src={iconEditDoc} className={styles.icon7} alt="Edit" />
-              <p className={styles.text19}>编辑迭代文档</p>
+              <p className={styles.text19}>编辑历史文档</p>
             </div>
             <div className={styles.paragraph2}>
               <p className={styles.text20}>
-                上传后系统将通过 Kimi K2.5 模型与该产品线当前合并版本进行冲突比对
+                上传后系统将通过 Kimi K2.5 模型与该产品线当前基线进行冲突比对
               </p>
             </div>
           </div>

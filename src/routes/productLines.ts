@@ -2,26 +2,138 @@
 import { Router, Response , Request} from 'express'
 import { z } from 'zod'
 import { prisma } from '../utils/prisma'
-import { authenticate, requireProductLineAccess, requireAdmin } from '../middleware/auth'
+import { authenticate, requireProductLineAccess } from '../middleware/auth'
 // @ts-ignore
 import HTMLToDOCX from 'html-to-docx'
 import { clearProductLineGraph } from '../utils/neo4j'
 import { writeOntologyToNeo4j } from '../utils/neo4j'
 import { AuthRequest } from '../types'
-import { NotFoundError, ValidationError } from '../utils/errors'
+import { AppError, NotFoundError, ValidationError } from '../utils/errors'
 import { getCurrentKnowledgeSnapshot } from '../services/knowledge.service'
 import { synthesizeBaselineFromKnowledge, extractGraphTriplets } from '../services/kimi.service'
+import type { LlmSessionOptions } from '../services/llmSessionAdapter.service'
 import { marked } from 'marked'
 import { logger } from '../utils/logger'
+import { ProductLineMemberRole, UserRole } from '@prisma/client'
 
 const router = Router()
 router.use(authenticate as any)
 
+const ProductLineTypeSchema = z.enum([
+  'face_to_customer',
+  'internal',
+  'public_service',
+  'design_spec',
+])
+const ProductLinePlatformSchema = z.enum([
+  'yunlian_front',
+  'yunzu_front',
+  'middle_platform',
+  'yunlian_back',
+  'yunzu_back',
+  'lianxin',
+])
+
 const ProductLineSchema = z.object({
   name: z.string().min(1).max(100),
   owners: z.array(z.string().min(1)).min(1),
+  type: ProductLineTypeSchema,
+  platforms: z.array(ProductLinePlatformSchema).min(1),
   description: z.string().max(2000).optional(),
 })
+
+function normalizeProductLinePlatforms(pl: { platforms?: unknown; platform?: unknown }) {
+  if (Array.isArray(pl.platforms) && pl.platforms.length > 0) {
+    return pl.platforms
+  }
+  if (typeof pl.platform === 'string') {
+    return [pl.platform]
+  }
+  return ['yunlian_front']
+}
+
+function normalizeOwnerNames(owners: string[]) {
+  return owners.map((owner) => owner.trim()).filter(Boolean)
+}
+
+function canEditProductLine(role?: ProductLineMemberRole | null, userRole?: UserRole) {
+  return userRole === UserRole.admin || role === ProductLineMemberRole.owner || role === ProductLineMemberRole.participant
+}
+
+function canDeleteProductLine(role?: ProductLineMemberRole | null, userRole?: UserRole) {
+  return userRole === UserRole.admin || role === ProductLineMemberRole.owner
+}
+
+async function getProductLineMemberRole(userId: string, productLineId: string) {
+  const member = await prisma.userProductLine.findUnique({
+    where: { userId_productLineId: { userId, productLineId } },
+    select: { role: true },
+  })
+  return member?.role || null
+}
+
+async function assertProductLineEditable(req: Request, productLineId: string) {
+  const authReq = req as AuthRequest
+  const memberRole = await getProductLineMemberRole(authReq.user!.userId, productLineId)
+  if (!canEditProductLine(memberRole, authReq.user!.role)) {
+    throw new AppError('您没有编辑该产品线的权限', 403)
+  }
+}
+
+async function assertProductLineDeletable(req: Request, productLineId: string) {
+  const authReq = req as AuthRequest
+  const memberRole = await getProductLineMemberRole(authReq.user!.userId, productLineId)
+  if (!canDeleteProductLine(memberRole, authReq.user!.role)) {
+    throw new AppError('您没有删除该产品线的权限', 403)
+  }
+}
+
+async function syncProductLineOwnerRoles(productLineId: string, owners: string[]) {
+  const ownerNames = normalizeOwnerNames(owners)
+  const activeUsers = await prisma.user.findMany({
+    where: { status: 'active' },
+    select: { id: true, username: true },
+  })
+
+  const ownerUsers = activeUsers.filter((user) => ownerNames.includes(user.username))
+  await prisma.$transaction(async (tx) => {
+    for (const user of ownerUsers) {
+      await tx.userProductLine.upsert({
+        where: { userId_productLineId: { userId: user.id, productLineId } },
+        create: { userId: user.id, productLineId, role: ProductLineMemberRole.owner },
+        update: { role: ProductLineMemberRole.owner },
+      })
+    }
+
+    const ownerUserIds = new Set(ownerUsers.map((user) => user.id))
+    const currentOwners = await tx.userProductLine.findMany({
+      where: { productLineId, role: ProductLineMemberRole.owner },
+      select: { userId: true },
+    })
+
+    for (const member of currentOwners) {
+      if (!ownerUserIds.has(member.userId)) {
+        await tx.userProductLine.update({
+          where: { userId_productLineId: { userId: member.userId, productLineId } },
+          data: { role: ProductLineMemberRole.viewer },
+        })
+      }
+    }
+  })
+}
+
+async function assertOwnersAreActiveUsers(owners: string[]) {
+  const ownerNames = normalizeOwnerNames(owners)
+  const users = await prisma.user.findMany({
+    where: { username: { in: ownerNames }, status: 'active' },
+    select: { username: true },
+  })
+  const found = new Set(users.map((user) => user.username))
+  const missing = ownerNames.filter((owner) => !found.has(owner))
+  if (missing.length > 0) {
+    throw new ValidationError(`负责人必须从系统用户中选择，未找到用户：${missing.join('、')}`)
+  }
+}
 
 const UpdateMergedContentSchema = z.object({
   content: z.string().min(1).max(2_000_000),
@@ -50,6 +162,10 @@ router.get('/', async (req: Request, res: Response) => {
     where,
     orderBy: { updatedAt: 'desc' },
     include: {
+      users: {
+        where: { userId: req.user!.userId },
+        select: { role: true },
+      },
       _count: {
         select: {
           documents: true,
@@ -61,19 +177,29 @@ router.get('/', async (req: Request, res: Response) => {
 
   res.json({
     success: true,
-    data: productLines.map((pl) => ({
-      id: pl.id,
-      name: pl.name,
-      owners: pl.owners,
-      description: pl.description,
-      currentMergedContent: pl.currentMergedContent,
-      isProcessing: pl.isProcessing,
-      version: pl.version,
-      documentCount: pl._count.documents,
-      featureCount: pl._count.features,
-      createdAt: pl.createdAt,
-      updatedAt: pl.updatedAt,
-    })),
+    data: productLines.map((pl) => {
+      const platforms = normalizeProductLinePlatforms(pl as any)
+      const memberRole = pl.users[0]?.role || null
+      return {
+        id: pl.id,
+        name: pl.name,
+        owners: pl.owners,
+        type: pl.type,
+        platforms,
+        platform: platforms[0],
+        description: pl.description,
+        currentMergedContent: pl.currentMergedContent,
+        isProcessing: pl.isProcessing,
+        version: pl.version,
+        documentCount: pl._count.documents,
+        featureCount: pl._count.features,
+        memberRole,
+        canEdit: canEditProductLine(memberRole, req.user!.role),
+        canDelete: canDeleteProductLine(memberRole, req.user!.role),
+        createdAt: pl.createdAt,
+        updatedAt: pl.updatedAt,
+      }
+    }),
   })
 })
 
@@ -85,11 +211,24 @@ router.get(
   '/:id',
   requireProductLineAccess('id') as any,
   async (req: Request, res: Response) => {
+    const authReq = req as AuthRequest
     const pl = await prisma.productLine.findFirst({
       where: { id: req.params.id, deletedAt: null },
     })
     if (!pl) throw new NotFoundError('产品线')
-    res.json({ success: true, data: pl })
+    const platforms = normalizeProductLinePlatforms(pl as any)
+    const memberRole = await getProductLineMemberRole(authReq.user!.userId, pl.id)
+    res.json({
+      success: true,
+      data: {
+        ...pl,
+        platforms,
+        platform: platforms[0],
+        memberRole,
+        canEdit: canEditProductLine(memberRole, authReq.user!.role),
+        canDelete: canDeleteProductLine(memberRole, authReq.user!.role),
+      },
+    })
   },
 )
 
@@ -97,14 +236,35 @@ router.get(
  * POST /api/product-lines
  * 新建产品线
  */
-router.post('/', requireAdmin as any, async (req: Request, res: Response) => {
+router.post('/', async (req: Request, res: Response) => {
   const body = ProductLineSchema.safeParse(req.body)
   if (!body.success) throw new ValidationError(body.error.message)
 
-  const { name, owners, description } = body.data
+  const { name, owners, description, type, platforms } = body.data
+  await assertOwnersAreActiveUsers(owners)
 
-  const pl = await prisma.productLine.create({
-    data: { name, owners, description },
+  const pl = await prisma.$transaction(async (tx) => {
+    const created = await tx.productLine.create({
+      data: { name, owners, description, type, platforms },
+    })
+
+    // 访问规则：所有 ACTIVE 用户都能访问该产品线（写入 user_product_lines）
+    const ownerNames = normalizeOwnerNames(owners)
+    const activeUsers = await tx.user.findMany({
+      where: { status: 'active' },
+      select: { id: true, username: true },
+    })
+    if (activeUsers.length > 0) {
+      await tx.userProductLine.createMany({
+        data: activeUsers.map((u) => ({
+          userId: u.id,
+          productLineId: created.id,
+          role: ownerNames.includes(u.username) ? ProductLineMemberRole.owner : ProductLineMemberRole.viewer,
+        })),
+        skipDuplicates: true,
+      })
+    }
+    return created
   })
 
   res.status(201).json({ success: true, data: pl })
@@ -116,20 +276,28 @@ router.post('/', requireAdmin as any, async (req: Request, res: Response) => {
  */
 router.put(
   '/:id',
-  requireAdmin as any,
+  requireProductLineAccess('id') as any,
   async (req: Request, res: Response) => {
     const body = ProductLineSchema.partial().safeParse(req.body)
     if (!body.success) throw new ValidationError(body.error.message)
+    if (body.data.owners) {
+      await assertOwnersAreActiveUsers(body.data.owners)
+    }
 
     const pl = await prisma.productLine.findFirst({
       where: { id: req.params.id, deletedAt: null },
     })
     if (!pl) throw new NotFoundError('产品线')
+    await assertProductLineEditable(req, req.params.id)
 
     const updated = await prisma.productLine.update({
       where: { id: req.params.id },
       data: body.data,
     })
+
+    if (body.data.owners) {
+      await syncProductLineOwnerRoles(req.params.id, body.data.owners)
+    }
 
     res.json({ success: true, data: updated })
   },
@@ -169,6 +337,7 @@ router.post(
   '/:id/generate-baseline',
   requireProductLineAccess('id') as any,
   async (req: Request, res: Response) => {
+    const authReq = req as AuthRequest
     const pl = await prisma.productLine.findFirst({
       where: { id: req.params.id, deletedAt: null },
     })
@@ -183,9 +352,22 @@ router.post(
       title: item.chunk.title,
       content: item.chunk.content,
     }))
+    const actor = await prisma.user.findUnique({
+      where: { id: authReq.user!.userId },
+      select: { username: true },
+    })
+    const llmSession: LlmSessionOptions = {
+      profile: 'chat',
+      injectHistory: false,
+      debugActorUserId: authReq.user!.userId,
+      debugActorUsername: actor?.username ?? null,
+      debugSource: 'generate-baseline',
+      debugProductLineId: pl.id,
+    }
     const generated = await synthesizeBaselineFromKnowledge({
       existingBaseline: pl.currentMergedContent ?? '',
       knowledgeUnits,
+      session: llmSession,
     })
     const markdown = generated.content.replace(/!\[[^\]]*\]\([^)]+\)/g, '')
     const html = (await marked.parse(markdown)).replace(/<img[\s\S]*?>/gi, '')
@@ -201,7 +383,7 @@ router.post(
     setImmediate(async () => {
       try {
         await clearProductLineGraph(pl.id)
-        const graphResult = await extractGraphTriplets(html)
+        const graphResult = await extractGraphTriplets(html, '', llmSession)
         if (graphResult.relations.length > 0) {
           await writeOntologyToNeo4j(pl.id, graphResult.relations)
         }
@@ -228,12 +410,13 @@ router.post(
  */
 router.delete(
   '/:id',
-  requireAdmin as any,
+  requireProductLineAccess('id') as any,
   async (req: Request, res: Response) => {
     const pl = await prisma.productLine.findFirst({
       where: { id: req.params.id, deletedAt: null },
     })
     if (!pl) throw new NotFoundError('产品线')
+    await assertProductLineDeletable(req, req.params.id)
 
     const now = new Date()
 

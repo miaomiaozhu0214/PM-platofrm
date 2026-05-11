@@ -93,6 +93,69 @@ export async function extractRichHtmlFromBuffer(
  * 提取 HTML 中的各个章节区块
  * 假设基线文档主要是通过 h1, h2, h3 等标签进行结构化
  */
+/**
+ * 将产品线基线 HTML 转为结构化 Markdown 风格纯文本，供 Step2 比对等 LLM 提示词使用。
+ * - 去除 script/style 等噪声
+ * - 标题转为 # / ## / ###
+ * - 列表、段落换行统一，减少无意义标签干扰
+ * 若清洗后过短而原文很长，回退为简单剥标签（避免转换异常导致丢内容）。
+ */
+export function normalizeBaselineForCompare(html: string): string {
+  const raw = (html || '').trim()
+  if (!raw) return ''
+
+  const strippedNoise = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+
+  const decodeEntities = (text: string) =>
+    text
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#(\d+);/g, (_, n) => {
+        const code = Number(n)
+        return Number.isFinite(code) ? String.fromCharCode(code) : _
+      })
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+
+  const stripInnerTags = (text: string) => decodeEntities(text.replace(/<[^>]+>/g, '').trim())
+
+  let md = strippedNoise
+    .replace(/\r\n/g, '\n')
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\s*img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => `\n[图片](${src})\n`)
+    .replace(/<\s*h1[^>]*>([\s\S]*?)<\s*\/\s*h1\s*>/gi, (_m, text) => `\n# ${stripInnerTags(text)}\n`)
+    .replace(/<\s*h2[^>]*>([\s\S]*?)<\s*\/\s*h2\s*>/gi, (_m, text) => `\n## ${stripInnerTags(text)}\n`)
+    .replace(/<\s*h3[^>]*>([\s\S]*?)<\s*\/\s*h3\s*>/gi, (_m, text) => `\n### ${stripInnerTags(text)}\n`)
+    .replace(/<\s*h4[^>]*>([\s\S]*?)<\s*\/\s*h4\s*>/gi, (_m, text) => `\n#### ${stripInnerTags(text)}\n`)
+    .replace(/<\s*li[^>]*>([\s\S]*?)<\s*\/\s*li\s*>/gi, (_m, text) => `\n- ${stripInnerTags(text)}`)
+    .replace(/<\s*\/\s*(p|div|section|article|tr)\s*>/gi, '\n')
+    .replace(/<\s*\/\s*(td|th)\s*>/gi, ' | ')
+    .replace(/<[^>]+>/g, '')
+
+  md = decodeEntities(md)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  if (md.length < 80 && strippedNoise.length > 400) {
+    const fallback = decodeEntities(
+      strippedNoise
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    return fallback
+  }
+
+  return md
+}
+
 export function extractHtmlChunks(htmlContent: string): { title: string; content: string }[] {
   // 一个极其简单的基于正则的切块逻辑，按 h1/h2 标题切分
   // 实际生产中可以使用 cheerio 等更健壮的 HTML 解析器

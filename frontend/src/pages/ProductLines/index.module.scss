@@ -43,8 +43,7 @@ h6 {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
-      /* Strictly restore Figma padding: 32px 135px 0px */
-      padding: 32px 135px 0px;
+      padding: 32px 71px 0px;
       height: 100%;
       flex-grow: 1;
       row-gap: 24px;
@@ -188,11 +187,11 @@ h6 {
 
       .gridContainer {
         display: grid;
-        /* Using 3 columns as implied by the autoWrapper layout in Figma */
-        grid-template-columns: repeat(3, 1fr);
-        gap: 24px; /* Derived from margin-left: 24px and margin-top: 24px */
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 24px;
         align-self: stretch;
         padding-bottom: 32px;
+        width: 100%;
       }
 
       .productLineCard {
@@ -205,13 +204,7 @@ h6 {
         box-shadow: 0px 1px 3px 0px #0000001a, 0px 1px 2px -1px #0000001a;
         background: #ffffff;
         overflow: hidden;
-        /* margin-bottom: 24px; Removed margin since we use grid gap */
-
-        &:hover {
-          .container9 {
-            opacity: 1 !important;
-          }
-        }
+        min-width: 0;
 
         .productLines2 {
           display: flex;
@@ -220,18 +213,19 @@ h6 {
           align-items: flex-start;
           align-self: stretch;
           margin-right: 1px;
-          /* Restored exact padding */
-          padding: 24px 24px 0px;
-          height: 148px;
+          padding: 24px;
+          height: 203px;
           row-gap: 16px;
 
           .container14 {
             display: flex;
             flex-direction: column;
-            flex-shrink: 0;
+            flex: 1;
+            min-height: 0;
             align-items: flex-start;
             align-self: stretch;
             row-gap: 12px;
+            overflow: hidden;
 
             .container12 {
               display: flex;
@@ -239,37 +233,44 @@ h6 {
               align-items: center;
               align-self: stretch;
               justify-content: flex-start;
-              /* Restored padding-right if necessary, but flex layout handles it better. 
-                 Original: padding-right: 208px; which seems excessive for dynamic content.
-                 Keeping flex behavior for names. */
               height: 20px;
+              min-width: 0;
 
               .icon5 {
                 margin-right: 8px; /* Added margin for spacing */
+                flex-shrink: 0;
               }
 
               .container11 {
                 display: flex;
                 align-items: center;
-                /* justify-content: space-between; Original had fixed width */
-                flex-wrap: wrap;
+                flex: 1;
+                min-width: 0;
+                flex-wrap: nowrap;
+                overflow: hidden;
 
                 .text12 {
                   display: flex;
                   align-items: center;
+                  flex-shrink: 1;
+                  min-width: 0;
+                  max-width: 104px;
                   border-radius: 4px;
                   background: #f1f5f9;
                   padding: 2px 8px;
                   margin-right: 4px; /* Spacing between tags */
 
                   .text11 {
-                    flex-shrink: 0;
+                    min-width: 0;
                     line-height: 16px;
                     letter-spacing: 0;
                     color: #314158;
                     font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
                     font-size: 12px;
                     font-weight: 500;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
                   }
                 }
               }
@@ -277,11 +278,11 @@ h6 {
 
             .container13 {
               display: flex;
-              flex-shrink: 0;
+              flex: 1;
+              min-height: 0;
               align-items: flex-start;
               align-self: stretch;
-              /* justify-content: space-between; */
-              /* padding-right: 112px; */
+              min-width: 0;
 
               .icon7 {
                 margin-top: 2px;
@@ -289,13 +290,14 @@ h6 {
                 height: 16px;
                 overflow: hidden;
                 margin-right: 8px; /* Added margin */
+                flex-shrink: 0;
               }
 
               .paragraph2 {
                 display: flex;
                 align-items: flex-start; /* Changed to top alignment for multi-line text */
-                /* padding-top: 1px; */
-                /* height: 23px; */
+                flex: 1;
+                min-width: 0;
                 overflow: hidden;
 
                 .text13 {
@@ -314,29 +316,119 @@ h6 {
             }
           }
 
+          .cardFooter {
+            display: flex;
+            flex-shrink: 0;
+            align-items: center;
+            justify-content: flex-end;
+            align-self: stretch;
+            gap: 8px;
+            border-top: 1px solid #f1f5f9;
+            padding-top: 19px;
+          }
+
+          .cardActionButton {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            border: 1px solid #c7d2fe;
+            border-radius: 9px;
+            background: #eef2ff;
+            padding: 3px 10px;
+            color: #4f39f6;
+            font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+            font-size: 12px;
+            font-weight: 500;
+            line-height: 15px;
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+
+            img {
+              width: 14px;
+              height: 14px;
+              transition: filter 0.15s ease;
+            }
+
+            &:hover {
+              border-color: #a5b4fc;
+              background: #e0e7ff;
+
+              img {
+                filter: brightness(0) saturate(100%) invert(26%) sepia(89%) saturate(1933%) hue-rotate(227deg) brightness(101%) contrast(106%);
+              }
+            }
+          }
+
+          .cardActionDanger {
+            border-color: #fecdd3;
+            background: #fff1f2;
+            color: #e11d48;
+
+            &:hover {
+              border-color: #fda4af;
+              background: #ffe4e6;
+
+              img {
+                filter: invert(28%) sepia(94%) saturate(2864%) hue-rotate(330deg) brightness(92%) contrast(94%);
+              }
+            }
+          }
+
           .container10 {
             display: flex;
             flex-shrink: 0;
             align-items: flex-start;
             align-self: stretch;
             justify-content: space-between;
+            column-gap: 12px;
             height: 28px;
+            min-width: 0;
 
             .heading3 {
               display: flex;
-              flex-shrink: 0;
+              flex: 1;
+              min-width: 0;
               align-items: center;
               padding-bottom: 1px;
               height: 28px;
 
               .text10 {
+                min-width: 0;
                 line-height: 28px;
                 letter-spacing: 0;
                 color: #0f172b;
                 font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
                 font-size: 18px;
                 font-weight: 600;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
               }
+            }
+
+            .cardTopRight {
+              display: flex;
+              flex-shrink: 0;
+              align-items: center;
+              column-gap: 8px;
+              max-width: 45%;
+            }
+
+            .typeTag {
+              flex-shrink: 1;
+              min-width: 0;
+              border-radius: 999px;
+              background: #f1f5f9;
+              padding: 2px 8px;
+              max-width: 100%;
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+              color: #334155;
+              font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+              font-size: 12px;
+              font-weight: 500;
+              line-height: 16px;
             }
 
             .container9 {
@@ -523,6 +615,127 @@ h6 {
           &::placeholder {
             color: #0f172b80;
           }
+        }
+
+        .platformCheckboxGroup {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px;
+          align-self: stretch;
+        }
+
+        .platformCheckboxItem {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          border: 1px solid #e2e8f0;
+          border-radius: 12px;
+          background: #f8fafc;
+          padding: 10px 12px;
+          min-height: 42px;
+          color: #334155;
+          font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+
+          input {
+            width: 14px;
+            height: 14px;
+            accent-color: #4f39f6;
+            cursor: pointer;
+          }
+
+          &:hover {
+            border-color: #c4b5fd;
+            background: #f5f3ff;
+          }
+        }
+
+        .platformCheckboxItemActive {
+          border-color: #a78bfa;
+          background: #f5f3ff;
+          color: #4f39f6;
+        }
+
+        .ownerCheckboxGroup {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 10px;
+          align-self: stretch;
+        }
+
+        .ownerCheckboxItem {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          border: 1px solid #e2e8f0;
+          border-radius: 12px;
+          background: #f8fafc;
+          padding: 10px 12px;
+          min-height: 42px;
+          color: #334155;
+          font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+          font-size: 14px;
+          font-weight: 500;
+          cursor: pointer;
+          transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+
+          input {
+            width: 14px;
+            height: 14px;
+            accent-color: #4f39f6;
+            cursor: pointer;
+          }
+
+          span {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+
+          em {
+            margin-left: auto;
+            color: #94a3b8;
+            font-size: 12px;
+            font-style: normal;
+            white-space: nowrap;
+          }
+
+          &:hover {
+            border-color: #c4b5fd;
+            background: #f5f3ff;
+          }
+        }
+
+        .ownerCheckboxItemActive {
+          border-color: #a78bfa;
+          background: #f5f3ff;
+          color: #4f39f6;
+        }
+
+        .emptyOwnerOptions {
+          grid-column: 1 / -1;
+          border: 1px dashed #cbd5e1;
+          border-radius: 12px;
+          background: #f8fafc;
+          padding: 12px;
+          color: #64748b;
+          font-size: 13px;
+          text-align: center;
+        }
+
+        .unboundOwnerHint {
+          grid-column: 1 / -1;
+          border: 1px solid #fed7aa;
+          border-radius: 12px;
+          background: #fff7ed;
+          padding: 10px 12px;
+          color: #c2410c;
+          font-size: 13px;
+          line-height: 20px;
         }
 
         .text17 {
@@ -841,5 +1054,20 @@ h6 {
         }
       }
     }
+  }
+}
+
+/* 嵌入「基础配置」tab：保持 .frame > .layout4 > .productLines6 选择器链，避免嵌套样式失效 */
+.frame.embedInPlatform {
+  height: 100%;
+  min-height: 480px;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+
+  > .layout4 {
+    min-height: 0;
+    flex: 1;
+    height: 100%;
   }
 }

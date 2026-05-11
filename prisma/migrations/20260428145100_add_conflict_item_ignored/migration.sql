@@ -1,0 +1,2 @@
+ALTER TABLE "conflict_items"
+ADD COLUMN IF NOT EXISTS "ignored" BOOLEAN NOT NULL DEFAULT false;

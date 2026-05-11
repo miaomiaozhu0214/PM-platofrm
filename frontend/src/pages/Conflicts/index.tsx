@@ -255,7 +255,7 @@ const Conflicts: React.FC = () => {
               <p className={styles.title}>冲突检测与处理</p>
             </div>
             <p className={styles.descRow}>
-              Kimi K2.5 模型深度比对历史基线文档，为您标记出逻辑相悖、功能重复或存在隐患的内容，确保系统迭代的平滑性与一致性。
+              Kimi K2.5 模型深度比对基线文档，为您标记出逻辑相悖、功能重复或存在隐患的内容，确保历史文档处理的一致性。
             </p>
           </div>
 

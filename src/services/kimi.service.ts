@@ -18,6 +18,7 @@
 
 import OpenAI, { toFile } from 'openai'
 import { logger } from '../utils/logger'
+import { normalizeBaselineForCompare } from '../utils/documentParser'
 import type {
   ParseResult,
   CompareResult,
@@ -27,31 +28,103 @@ import type {
   FeatureChangeDto,
   OntologyRelation,
 } from '../types'
+import type { LlmSessionOptions } from './llmSessionAdapter.service'
+import { auditLlmCall, buildInjectedHistoryPrefix } from './llmSessionAdapter.service'
+import { saveLlmPromptDebugLog } from './llmPromptDebugLog.service'
+import { getPlatformSettingFromCache } from './platformSettings.service'
+import { getPromptTemplateContent } from './promptTemplates.service'
+import { runCursorSdkOneShotWithPrompt } from './cursorSdkTest.service'
 
-// ─── Kimi 客户端初始化 ───────────────────────────────────────────────────────
+// ─── Kimi 客户端初始化（按需创建，避免本地缺 key 无法启动） ─────────────────────
 
-const kimiClient = new OpenAI({
-  apiKey: process.env.KIMI_API_KEY!,
-  baseURL: process.env.KIMI_BASE_URL || 'https://api.moonshot.cn/v1',
-  timeout: Number(process.env.KIMI_TIMEOUT_MS) || 600_000, // 增加到 10 分钟以避免网关超时
-  maxRetries: 1, // 增加1次内部重试
-})
+let _kimiClient: OpenAI | null = null
+let _kimiFileClient: OpenAI | null = null
+let _kimiClientSignature: string | null = null
+let _kimiFileClientSignature: string | null = null
 
-// 添加单独的文件上传客户端，使用正确的接口地址
-const kimiFileClient = new OpenAI({
-  apiKey: process.env.KIMI_API_KEY!,
-  baseURL: 'https://api.moonshot.cn/v1', // 强制使用官方 API 地址进行文件上传，不要带 /files
-  timeout: Number(process.env.KIMI_TIMEOUT_MS) || 600_000, // 增加到 10 分钟以避免网关超时
-  maxRetries: 1, // 增加1次内部重试
-})
+function getKimiApiKey(): string {
+  // 真实环境：只从「基础配置」读取（通过启动加载/更新时写入缓存）
+  const key = getPlatformSettingFromCache('KIMI_API_KEY')
+  if (!key) {
+    throw new Error('缺少 KIMI_API_KEY（请在「基础配置」中由管理员设置）。当前环境将无法使用 AI 能力。')
+  }
+  return key
+}
 
-const MODEL = process.env.KIMI_MODEL || 'kimi-k2.5'
+function getKimiRuntimeConfig() {
+  const apiKey = getKimiApiKey()
+  const baseURL = getPlatformSettingFromCache('KIMI_BASE_URL') || 'https://api.moonshot.cn/v1'
+  const timeoutMsRaw = getPlatformSettingFromCache('KIMI_TIMEOUT_MS')
+  const timeout = timeoutMsRaw ? Number(timeoutMsRaw) : 600_000
+  const model = getPlatformSettingFromCache('KIMI_MODEL') || 'kimi-k2.5'
+  const signature = JSON.stringify({ baseURL, timeout, hasKey: !!apiKey })
+  const fileSignature = JSON.stringify({ baseURL: 'https://api.moonshot.cn/v1', timeout, hasKey: !!apiKey })
+  return { apiKey, baseURL, timeout, model, signature, fileSignature }
+}
+
+function getKimiClient(): OpenAI {
+  const cfg = getKimiRuntimeConfig()
+  if (_kimiClient && _kimiClientSignature === cfg.signature) return _kimiClient
+  _kimiClientSignature = cfg.signature
+  _kimiClient = new OpenAI({
+    apiKey: cfg.apiKey,
+    baseURL: cfg.baseURL,
+    timeout: cfg.timeout,
+    maxRetries: 1,
+  })
+  return _kimiClient
+}
+
+function getKimiFileClient(): OpenAI {
+  const cfg = getKimiRuntimeConfig()
+  if (_kimiFileClient && _kimiFileClientSignature === cfg.fileSignature) return _kimiFileClient
+  _kimiFileClientSignature = cfg.fileSignature
+  _kimiFileClient = new OpenAI({
+    apiKey: cfg.apiKey,
+    baseURL: 'https://api.moonshot.cn/v1',
+    timeout: cfg.timeout,
+    maxRetries: 1,
+  })
+  return _kimiFileClient
+}
+
+function getModel(): string {
+  return getKimiRuntimeConfig().model
+}
+
+function getConfiguredTemperature(overrideTemperature?: number): number {
+  const configured = getPlatformSettingFromCache('KIMI_TEMPERATURE') || process.env.KIMI_TEMPERATURE
+  const raw = configured?.trim() ? Number(configured) : overrideTemperature ?? 0.1
+  return Number.isFinite(raw) ? raw : 0.1
+}
+
+function normalizeJsonLikeText(text: string): string {
+  return text
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/,\s*([}\]])/g, '$1')
+}
 
 // 输入字符上限（根据 Moonshot 官方限制，建议单次请求上下文不要超过 100k~128k token，约合 15万-20万 中文字符）
 // 为了避免 504 网关超时，我们将单次发送给大模型的字符数严格控制在安全范围内
 const MAX_CHARS_SINGLE    = 150_000  // 单文档最大字符数 (约10万Token)
 const MAX_CHARS_BASELINE  = 150_000  // 比对时基线文档最大字符数 (约10万Token)
 const MAX_CHARS_TARGET    = 100_000  // 比对时迭代文档最大字符数
+const DEFAULT_EXTRACT_CHUNK_CHARS = 35_000
+const DEFAULT_EXTRACT_SINGLE_MAX_CHARS = 70_000
+const DEFAULT_JSON_MAX_TOKENS = 8_192
+
+function resolveLlmDebugMeta(taskName: string, session?: LlmSessionOptions) {
+  return {
+    actorUserId: (session?.debugActorUserId && String(session.debugActorUserId).trim()) || 'unknown',
+    actorUsername: session?.debugActorUsername ?? null,
+    source: (session?.debugSource && String(session.debugSource).trim()) || 'kimi',
+    productLineId: session?.debugProductLineId ?? null,
+    documentId: session?.debugDocumentId ?? null,
+    chatSessionId: session?.sessionId ?? null,
+    trigger: taskName,
+  }
+}
 
 // ─── 文件上传与获取 ─────────────────────────────────────────────────────────────
 
@@ -65,7 +138,7 @@ export async function uploadFile(fileBuffer: Buffer, fileName: string): Promise<
   logger.info(`[Kimi] 开始上传文件: ${fileName}, size=${fileBuffer.length}`)
   try {
     const file = await toFile(fileBuffer, fileName)
-    const response = await kimiFileClient.files.create({
+    const response = await getKimiFileClient().files.create({
       file,
       purpose: 'file-extract' as any, // Moonshot 专用 purpose
     })
@@ -85,7 +158,7 @@ export async function uploadFile(fileBuffer: Buffer, fileName: string): Promise<
 export async function getFileContent(fileId: string): Promise<string> {
   logger.info(`[Kimi] 获取文件内容: ${fileId}`)
   try {
-    const response = await kimiFileClient.files.content(fileId)
+    const response = await getKimiFileClient().files.content(fileId)
     const rawContent = await response.text()
     logger.info(`[Kimi] 获取文件内容成功, 原始长度=${rawContent.length}`)
     
@@ -117,14 +190,17 @@ async function callKimiJson<T>(
   taskName: string,
   overrideTemperature?: number,
   diagnosticMeta?: Record<string, unknown>,
+  session?: LlmSessionOptions,
 ): Promise<T> {
   const t0 = Date.now()
-  const temperature = overrideTemperature ?? Number(process.env.KIMI_TEMPERATURE || 0.1)
-  const finalTemperature = MODEL === 'kimi-k2.5' ? 1 : temperature
+  const temperature = getConfiguredTemperature(overrideTemperature)
+  const model = getModel()
+  // Moonshot kimi-k2.* 系列目前仅支持 temperature=1
+  const finalTemperature = model.startsWith('kimi-k2') ? 1 : temperature
   logger.info(
     `[KimiDiag] request ${JSON.stringify({
       taskName,
-      model: MODEL,
+      model,
       requestChars: userContent.length,
       temperature: finalTemperature,
       ...diagnosticMeta,
@@ -133,21 +209,32 @@ async function callKimiJson<T>(
 
   let raw = ''
   let responseDoneAt = 0
+  const injectedPrefix = session ? await buildInjectedHistoryPrefix(session) : ''
+  const finalUserContent = injectedPrefix ? `${injectedPrefix}${userContent}` : userContent
+  const dbg = resolveLlmDebugMeta(taskName, session)
+  void saveLlmPromptDebugLog({
+    ...dbg,
+    model,
+    temperature: finalTemperature,
+    systemPrompt,
+    userContent: finalUserContent,
+  })
   try {
-    const response = await kimiClient.chat.completions.create({
-      model: MODEL,
+    const response = await getKimiClient().chat.completions.create({
+      model,
       messages: [
         { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent },
+        { role: 'user', content: finalUserContent },
       ],
       temperature: finalTemperature,
+      max_tokens: numericEnv('KIMI_JSON_MAX_TOKENS', DEFAULT_JSON_MAX_TOKENS),
     })
     responseDoneAt = Date.now()
     raw = response.choices[0]?.message?.content ?? ''
     logger.info(
       `[KimiDiag] response ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         elapsedMs: responseDoneAt - t0,
         receivedRawChars: raw.length,
       })}`,
@@ -159,7 +246,7 @@ async function callKimiJson<T>(
     logger.error(
       `[KimiDiag] failed ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         timeoutPhase: phase,
         elapsedMs: Date.now() - t0,
         requestChars: userContent.length,
@@ -178,13 +265,29 @@ async function callKimiJson<T>(
     .trim()
 
   try {
-    const parsed = JSON.parse(jsonStr) as T
+    let parsed: T
+    try {
+      parsed = JSON.parse(jsonStr) as T
+    } catch {
+      parsed = JSON.parse(normalizeJsonLikeText(jsonStr)) as T
+    }
+    if (session?.sessionId) {
+      await auditLlmCall({
+        opts: session,
+        taskName,
+        model,
+        systemPrompt,
+        userContent: finalUserContent,
+        assistantContent: raw,
+        diagnosticMeta,
+      })
+    }
     return parsed
   } catch (e) {
     logger.error(
       `[KimiDiag] failed ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         timeoutPhase: 'after_response_parse',
         elapsedMs: responseDoneAt - t0,
         receivedRawChars: raw.length,
@@ -205,14 +308,17 @@ async function callKimiText(
   taskName: string,
   overrideTemperature?: number,
   diagnosticMeta?: Record<string, unknown>,
+  session?: LlmSessionOptions,
 ): Promise<string> {
   const t0 = Date.now()
-  const temperature = overrideTemperature ?? Number(process.env.KIMI_TEMPERATURE || 0.1)
-  const finalTemperature = MODEL === 'kimi-k2.5' ? 1 : temperature
+  const temperature = getConfiguredTemperature(overrideTemperature)
+  const model = getModel()
+  // Moonshot kimi-k2.* 系列目前仅支持 temperature=1
+  const finalTemperature = model.startsWith('kimi-k2') ? 1 : temperature
   logger.info(
     `[KimiDiag] request ${JSON.stringify({
       taskName,
-      model: MODEL,
+      model,
       requestChars: userContent.length,
       temperature: finalTemperature,
       ...diagnosticMeta,
@@ -221,12 +327,22 @@ async function callKimiText(
 
   let raw = ''
   let responseDoneAt = 0
+  const injectedPrefix = session ? await buildInjectedHistoryPrefix(session) : ''
+  const finalUserContent = injectedPrefix ? `${injectedPrefix}${userContent}` : userContent
+  const dbg = resolveLlmDebugMeta(taskName, session)
+  void saveLlmPromptDebugLog({
+    ...dbg,
+    model,
+    temperature: finalTemperature,
+    systemPrompt,
+    userContent: finalUserContent,
+  })
   try {
-    const response = await kimiClient.chat.completions.create({
-      model: MODEL,
+    const response = await getKimiClient().chat.completions.create({
+      model,
       messages: [
         { role: 'system', content: systemPrompt },
-        { role: 'user', content: userContent },
+        { role: 'user', content: finalUserContent },
       ],
       temperature: finalTemperature,
     })
@@ -235,7 +351,7 @@ async function callKimiText(
     logger.info(
       `[KimiDiag] response ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         elapsedMs: responseDoneAt - t0,
         receivedRawChars: raw.length,
       })}`,
@@ -247,7 +363,7 @@ async function callKimiText(
     logger.error(
       `[KimiDiag] failed ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         timeoutPhase: phase,
         elapsedMs: Date.now() - t0,
         requestChars: userContent.length,
@@ -269,7 +385,7 @@ async function callKimiText(
     logger.error(
       `[KimiDiag] failed ${JSON.stringify({
         taskName,
-        model: MODEL,
+        model,
         timeoutPhase: 'after_response_parse',
         elapsedMs: responseDoneAt - t0,
         receivedRawChars: raw.length,
@@ -280,6 +396,17 @@ async function callKimiText(
   }
   if (raw.includes('504 Gateway Time-out') || raw.includes('<html>')) {
     throw new Error(`[after_response_parse] ${taskName} API 网关超时 (504 Gateway Time-out)，请重试。`)
+  }
+  if (session?.sessionId) {
+    await auditLlmCall({
+      opts: session,
+      taskName,
+      model,
+      systemPrompt,
+      userContent: finalUserContent,
+      assistantContent: raw,
+      diagnosticMeta,
+    })
   }
   return text
 }
@@ -292,7 +419,11 @@ function isRetryableKimiError(err: unknown): boolean {
     msg.includes('gateway timeout') ||
     msg.includes('429') ||
     msg.includes('overloaded') ||
-    msg.includes('before_response')
+    msg.includes('before_response') ||
+    msg.includes('after_response_parse') ||
+    msg.includes('无法解析为 json') ||
+    msg.includes('unexpected end of json') ||
+    msg.includes('unterminated string')
   )
 }
 
@@ -308,6 +439,7 @@ async function callKimiTextWithRetry(
   diagnosticMeta: Record<string, unknown> | undefined,
   maxAttempts: number,
   baseDelayMs: number,
+  session?: LlmSessionOptions,
 ): Promise<string> {
   let lastErr: unknown
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -316,7 +448,45 @@ async function callKimiTextWithRetry(
         ...diagnosticMeta,
         attempt,
         maxAttempts,
-      })
+      }, session)
+    } catch (err) {
+      lastErr = err
+      const retryable = isRetryableKimiError(err)
+      if (!retryable || attempt >= maxAttempts) break
+      const delay = baseDelayMs * Math.pow(2, attempt - 1)
+      logger.warn(
+        `[KimiDiag] retry ${JSON.stringify({
+          taskName,
+          attempt,
+          maxAttempts,
+          delayMs: delay,
+          reason: String(err).slice(0, 200),
+        })}`,
+      )
+      await sleep(delay)
+    }
+  }
+  throw lastErr
+}
+
+async function callKimiJsonWithRetry<T>(
+  systemPrompt: string,
+  userContent: string,
+  taskName: string,
+  overrideTemperature: number | undefined,
+  diagnosticMeta: Record<string, unknown> | undefined,
+  maxAttempts: number,
+  baseDelayMs: number,
+  session?: LlmSessionOptions,
+): Promise<T> {
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await callKimiJson<T>(systemPrompt, userContent, taskName, overrideTemperature, {
+        ...diagnosticMeta,
+        attempt,
+        maxAttempts,
+      }, session)
     } catch (err) {
       lastErr = err
       const retryable = isRetryableKimiError(err)
@@ -420,49 +590,19 @@ function dedupeChanges(changes: FeatureChangeDto[]): FeatureChangeDto[] {
 // 识别文档是"完整基线文档"还是"局部迭代文档"，提取涉及功能范围
 // ─────────────────────────────────────────────────────────────────────────────
 
-const PARSE_SYSTEM = `你是一名专业的产品需求文档分析师。
-
-## 任务说明
-用户将提供一份从需求文档中提取的原始产品需求文档文本。
-该文档可能是以下两种类型之一：
-- **全量文档（full）**：包含产品线全部功能的完整需求规格文档
-- **局部迭代文档（partial）**：只描述本次迭代新增、修改或删除的某几个功能，不涵盖产品线全部功能
-
-## 文档类型判定规则
-- 文档类型由系统按上传顺序确定，不基于内容语义判断
-- 每个产品线上传的第一个文档必须输出 docType="full"
-- 每个产品线后续上传的文档必须输出 docType="partial"
-
-## 输出要求
-仅以 JSON 格式返回，不包含任何额外说明，不要输出思考过程：
-{
-   "docType":         "full" | "partial",
-  "summary":         "<不超过100字的内容摘要，说明本文档描述了哪些功能的哪些变更>",
-  "coveredFeatures": [
-    "<本文档明确涉及的功能名称或功能模块名称1>",
-    "<本文档明确涉及的功能名称或功能模块名称2>"
-  ],
-  "sections": ["<顶层章节标题1>", "<顶层章节标题2>"]
-}
-
-## 重要注意
-- coveredFeatures 必须基于文档正文内容的语义提取，而非章节目录标题
-- 对于 partial 文档，coveredFeatures 应精确列出本次迭代涉及的功能范围（建议 5~80 个，能覆盖全部实质变更）
-- 对于 full 文档，coveredFeatures 需要尽可能完整地列出文档中的模块与关键子功能，不要只给粗粒度模块名
-- 不限制按“角色/页面/流程/对象”等写法，必须按文档实际结构完整提取
-- docType 必须严格遵循输入中的文档类型约束`
-
 type ParseDocType = 'full' | 'partial'
 
 export async function parseDocumentContent(
   rawText: string,
   forcedDocType: ParseDocType,
+  session?: LlmSessionOptions,
 ): Promise<ParseResult> {
   const forcedTypeText = `【文档类型约束】\n本次文档类型已由系统规则确定，必须输出 docType="${forcedDocType}"。`
   const userContent = `${forcedTypeText}\n\n请解析以下文档内容：\n\n${rawText.slice(0, MAX_CHARS_SINGLE)}`
+  const systemPrompt = await getPromptTemplateContent('document.parse.system')
   
   // Omit content from the type we expect Kimi to return
-  const parsed = await callKimiJson<Omit<ParseResult, 'content'>>(PARSE_SYSTEM, userContent, 'Step1-文档解析')
+  const parsed = await callKimiJson<Omit<ParseResult, 'content'>>(systemPrompt, userContent, 'Step1-文档解析', undefined, undefined, session)
   
   // 简单的本地文本规整：去除过多的连续空行
   const cleanedContent = rawText.replace(/\n{3,}/g, '\n\n').trim()
@@ -474,56 +614,6 @@ export async function parseDocumentContent(
 // Step 2: 版本比对与冲突检测
 // 关键：partial 文档只在其 coveredFeatures 范围内比对，不将未提及功能视为删除
 // ─────────────────────────────────────────────────────────────────────────────
-
-const COMPARE_SYSTEM = `你是一名专业的产品需求评审专家。请严格、高效地执行比对。
-
-## 输入说明
-你将收到：
-1. 【迭代文档类型】：full（全量）或 partial（局部迭代）
-2. 【迭代文档涉及的功能范围】：本次文档明确描述的功能列表
-3. 【基线版本文档】：当前产品线完整的合并版需求文档（全量）
-4. 【迭代文档】：本次提交的需求文档
-
-## 比对规则（非常重要）
-
-### 若迭代文档类型为 partial（局部迭代）：
-- **只在"涉及的功能范围"内进行比对**，请忽略其他无关的章节，这能大幅提升你的处理速度！
-- 基线文档中未被本次迭代涉及的功能，完全保持不变，不视为删除，不列入任何结论
-- 比对时聚焦：迭代文档中描述的功能内容 vs 基线文档中对应功能的原有内容
-- **【重要：级联删除】**：如果迭代文档指明删除了某功能，你必须检查【基线相关区块】中是否包含该功能的下游关联实体（参考【Neo4j知识图谱提示】）。如果存在，必须将这些涉及关联实体的规则、表格行、状态流转描述一并识别为 \`deleted\` 或 \`modified\`，做到彻底清理残余。
-
-### 若迭代文档类型为 full（全量）：
-- 对全文进行完整比对
-- 基线文档中有但迭代文档中没有的功能，视为删除（列入 differences，type=deleted）
-
-## 冲突 vs 差异的区分
-- **冲突（conflict）**：同一功能的同一规则，两版本描述存在直接矛盾
-  例：同一字段的取值范围不一致（旧：≤50字 vs 新：≤200字），同一流程的关键步骤顺序相反
-- **差异（difference）**：不矛盾的变更，可直接合并
-  例：新增一个功能点，修改某功能的描述（内容变化但不矛盾），删除某功能
-
-## 输出格式（仅 JSON，不包含任何额外说明，不要输出思考过程）
-{
-  "hasConflict": true | false,
-  "conflicts": [
-    {
-      "featurePath": "<所属功能路径，如：用户管理 > 登录>",
-      "description": "<简要描述冲突的核心矛盾点，不超过80字>",
-      "originalText": "<基线版本原文，限500字以内>",
-      "targetText":   "<迭代版本原文，限500字以内>"
-    }
-  ],
-  "differences": [
-    {
-      "featurePath":  "<所属功能路径>",
-      "section":      "<文档章节名称>",
-      "type":         "added" | "modified" | "deleted",
-      "originalText": "<基线版本原文，若有，限300字以内>",
-      "targetText":   "<迭代版本原文，若有，限300字以内>",
-      "description":  "<变更描述，不超过100字>"
-    }
-  ]
-}`
 
 function withCompareMeta(result: CompareResult, meta: {
   compareMode: NonNullable<CompareResult['compareMode']>
@@ -544,7 +634,7 @@ function withCompareMeta(result: CompareResult, meta: {
   }
 }
 
-export async function compareDocuments(params: {
+type CompareDocumentsParams = {
   baselineContent?: string
   knowledgeChunks?: CompareKnowledgeChunk[]
   targetContent: string
@@ -555,7 +645,10 @@ export async function compareDocuments(params: {
   requiresManualReview?: boolean
   manualReviewReason?: string
   evidenceSummary?: CompareResult['evidenceSummary']
-}): Promise<CompareResult> {
+  session?: LlmSessionOptions
+}
+
+function buildCompareUserContent(params: CompareDocumentsParams) {
   const {
     baselineContent = '',
     knowledgeChunks = [],
@@ -566,8 +659,11 @@ export async function compareDocuments(params: {
     confidence = baselineContent.trim() ? 'high' : 'medium',
     requiresManualReview = false,
     manualReviewReason,
-    evidenceSummary,
   } = params
+  /** 基线库内为 HTML，灌入比对 prompt 前统一转为 Markdown 风格纯文本，减少标签噪声 */
+  const baselineForPrompt = baselineContent.trim()
+    ? normalizeBaselineForCompare(baselineContent)
+    : ''
   const coveredFeaturesText =
     parseResult.coveredFeatures.length > 0
       ? parseResult.coveredFeatures.map((f, i) => `${i + 1}. ${f}`).join('\n')
@@ -581,12 +677,14 @@ export async function compareDocuments(params: {
     ? `\n\n【知识证据模式】\n本次未提供完整基线文档，只提供了与本次功能最相关的历史知识分片。你只能在这些证据覆盖到的范围内判断差异与冲突。\n- 未召回到的内容不等于不存在，严禁据此判断为删除\n- 若证据不足以支持明确结论，仍可输出候选差异或候选冲突，但必须保持描述克制，避免扩大推断`
     : ''
   const baselinePrompt = isKnowledgeMode
-    ? `\n\n【历史知识分片】\n${JSON.stringify(knowledgeChunks.map((chunk) => ({
-        logicalChunkKey: chunk.logicalChunkKey,
-        title: chunk.title,
-        content: chunk.content.slice(0, 6_000),
-      })))}`
-    : `\n\n【基线版本文档(相关部分)】\n${baselineContent.slice(0, MAX_CHARS_BASELINE)}`
+    ? `\n\n【历史知识分片】\n${JSON.stringify(
+        knowledgeChunks.map((chunk) => ({
+          logicalChunkKey: chunk.logicalChunkKey,
+          title: normalizeBaselineForCompare(chunk.title || '').slice(0, 500),
+          content: normalizeBaselineForCompare(chunk.content || '').slice(0, 6_000),
+        })),
+      )}`
+    : `\n\n【基线版本文档(相关部分)】\n${baselineForPrompt.slice(0, MAX_CHARS_BASELINE)}`
 
   const userContent = [
     `【迭代文档类型】${parseResult.docType === 'full' ? 'full（全量文档）' : 'partial（局部迭代文档）'}`,
@@ -597,7 +695,103 @@ export async function compareDocuments(params: {
     `\n\n---分隔线---\n\n【迭代文档】\n${targetContent.slice(0, MAX_CHARS_TARGET)}`,
   ].join('')
 
-  const result = await callKimiJson<CompareResult>(COMPARE_SYSTEM, userContent, 'Step2-版本比对')
+  return userContent
+}
+
+function stripJsonCodeFence(raw: string) {
+  return raw
+    .replace(/^```(?:json)?\s*/im, '')
+    .replace(/\s*```\s*$/m, '')
+    .trim()
+}
+
+async function parseStep2CompareJson(raw: string): Promise<CompareResult> {
+  const jsonStr = stripJsonCodeFence(raw)
+  try {
+    try {
+      return JSON.parse(jsonStr) as CompareResult
+    } catch {
+      return JSON.parse(normalizeJsonLikeText(jsonStr)) as CompareResult
+    }
+  } catch (err) {
+    throw new Error(`[after_response_parse] Step2-Cursor版本比对 返回内容无法解析为 JSON：${String(err)}；rawPreview=${raw.slice(0, 500)}`)
+  }
+}
+
+export async function compareDocuments(params: CompareDocumentsParams): Promise<CompareResult> {
+  const {
+    baselineContent = '',
+    compareMode = baselineContent.trim() ? 'full_baseline' : 'knowledge_chunks',
+    confidence = baselineContent.trim() ? 'high' : 'medium',
+    requiresManualReview = false,
+    manualReviewReason,
+    evidenceSummary,
+  } = params
+  const userContent = buildCompareUserContent(params)
+
+  const systemPrompt = await getPromptTemplateContent('document.compare.system')
+  const result = await callKimiJson<CompareResult>(systemPrompt, userContent, 'Step2-版本比对', undefined, undefined, params.session)
+  return withCompareMeta(result, {
+    compareMode,
+    confidence,
+    requiresManualReview,
+    manualReviewReason,
+    evidenceSummary,
+  })
+}
+
+export async function compareDocumentsWithCursor(params: CompareDocumentsParams): Promise<CompareResult> {
+  const {
+    baselineContent = '',
+    compareMode = baselineContent.trim() ? 'full_baseline' : 'knowledge_chunks',
+    confidence = baselineContent.trim() ? 'high' : 'medium',
+    requiresManualReview = false,
+    manualReviewReason,
+    evidenceSummary,
+  } = params
+  const userContent = buildCompareUserContent(params)
+  const systemPrompt = await getPromptTemplateContent('document.compare.system')
+  const prompt = [
+    systemPrompt,
+    '',
+    '重要输出约束：只输出一个合法 JSON 对象，不要输出 markdown 代码块，不要输出解释性文字。',
+    'JSON 顶层字段必须包含：hasConflict、conflicts、differences。',
+    '',
+    userContent,
+  ].join('\n')
+
+  const output = await runCursorSdkOneShotWithPrompt({ prompt })
+  const raw = output.result || ''
+  void saveLlmPromptDebugLog({
+    actorUserId: params.session?.debugActorUserId || 'system',
+    actorUsername: params.session?.debugActorUsername ?? '后台文档流水线',
+    source: params.session?.debugSource || 'document-job-cursor',
+    trigger: 'Step2-Cursor版本比对',
+    productLineId: params.session?.debugProductLineId ?? null,
+    documentId: params.session?.debugDocumentId ?? null,
+    chatSessionId: params.session?.sessionId ?? null,
+    model: String(output.model || process.env.CURSOR_SDK_MODEL || 'cursor-sdk'),
+    temperature: null,
+    systemPrompt,
+    userContent: output.rawPrompt,
+  })
+
+  const result = await parseStep2CompareJson(raw)
+  if (params.session?.sessionId) {
+    await auditLlmCall({
+      opts: params.session,
+      taskName: 'Step2-Cursor版本比对',
+      model: String(output.model || process.env.CURSOR_SDK_MODEL || 'cursor-sdk'),
+      systemPrompt,
+      userContent: output.rawPrompt,
+      assistantContent: raw,
+      diagnosticMeta: {
+        provider: 'cursor-sdk',
+        runId: output.runId,
+        durationMs: output.durationMs,
+      },
+    })
+  }
   return withCompareMeta(result, {
     compareMode,
     confidence,
@@ -611,92 +805,172 @@ export async function compareDocuments(params: {
 // Step 4: 功能变更提取
 // ─────────────────────────────────────────────────────────────────────────────
 
-const EXTRACT_SYSTEM = `你是一名专业的产品功能分析师。
+interface RawFeatureCandidate {
+  path?: string[]
+  nodeType?: string
+  changeType?: string
+  name?: string
+  sourceAnchor?: string
+  summary?: string
+  evidence?: string
+}
 
-## 任务说明
-你将收到：
-1. 【本次变更涉及的功能范围】：本次迭代文档明确描述的功能列表
-2. 【合并后的新版基线文档】：包含本次迭代所有变更的完整产品需求文档（HTML 格式）
-3. 【当前功能树结构】：产品线现有功能节点的层级路径（格式："模块 > 功能: 描述"）
-4. 【文档结构索引】：从文档结构中抽取的章节标题和结构锚点（用于防漏扫）
+interface NormalizedFeatureCandidate {
+  id: string
+  path: string[]
+  nodeType: 'module' | 'feature'
+  type: 'added' | 'modified' | 'deleted' | 'unchanged'
+  name: string
+  sourceAnchor?: string
+  summary: string
+  evidence?: string
+  chunkIndex: number
+}
 
-## 识别规则（重要）
+interface RawExtractChange {
+  path: string[]
+  nodeType: string
+  changeType: string
+  name: string
+  description: string
+}
 
-### 基于内容语义识别，而非目录标题
-- 功能节点的识别依据是文档**正文内容描述**，而非章节标题或目录编号
-- 例：章节标题"3.2 优化登录体验"，正文内容描述了"新增短信验证码登录"和"修改密码强度要求"两个具体功能点，应提取为两个独立的功能节点
-- 粒度：功能节点应为具体的、可测试的功能点，避免过于笼统（如"用户管理优化"）
+function toFeatureChanges(rawChanges: RawExtractChange[] = []): FeatureChangeDto[] {
+  return rawChanges.map((c) => ({
+    path: c.path,
+    nodeType: (c.nodeType as 'module' | 'feature') ?? 'feature',
+    type: mapChangeType(c.changeType),
+    name: c.name,
+    description: c.description,
+  }))
+}
 
-### 变更类型判断
-- **added**：新版基线文档中有，但当前功能树中没有的具体功能点
-- **modified**：功能的业务规则或描述发生了实质性变化（区别于措辞微调）
-- **deleted**：当前功能树中有，但新版基线文档中明确说明已删除/废弃的功能
-- **unchanged**：无变更，**不要列出**
+function cleanShortText(text: string | undefined, maxChars: number): string {
+  return (text || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, maxChars)
+}
 
-### 范围限定
-- 优先覆盖"本次变更涉及的功能范围"
-- 但不能只停留在该列表，必须基于【文档结构索引】做完整扫描，避免遗漏在不同维度（角色/流程/对象/页面）下描述的功能
-- 对于【文档结构索引】中的结构锚点，输出结果必须做到语义覆盖；允许同义归并，但不得漏掉实际存在的功能
-
-### 功能树层级规范（极其重要）
-- **第一层（nodeType: "module"）**：必须是大的功能模块，如"用户管理""支付流程""消息中心"。
-- **第二层及以下（nodeType: "feature"）**：必须是具体功能点，如"短信验证码登录""订单超时自动取消"。
-- **上下文挂靠**：提取的 \`path\` **必须尽量复用【当前功能树结构】中已有的模块路径**！绝对不要随意创建新的同义词模块（例如：如果已有“用户管理”，就不要新建“账号管理”）。
-- **命名规范**：\`name\` 字段必须高度精简（不超过 15 个字），且**绝对不能包含章节编号**（如 \`1.1\`, \`3.2.1\`）。
-
-## 输出格式（仅 JSON，不包含任何额外说明）
-{
-  "changes": [
-    {
-      "path":        ["<模块名>", "<功能名>"],
-      "nodeType":    "module" | "feature",
-      "changeType":  "added" | "modified" | "deleted" | "unchanged",
-      "name":        "<功能的语义名称（不含编号）>",
-      "description": "<从文档正文提取的详细功能描述，不超过300字>"
-    }
-  ],
-  "coverage": {
-    "coveredAnchors": ["<已覆盖的结构锚点>"],
-    "missingAnchors": ["<仍未覆盖的结构锚点，没有则空数组>"]
+function toFeatureCandidates(
+  rawCandidates: RawFeatureCandidate[] = [],
+  chunkIndex: number,
+  maxCandidates: number,
+): NormalizedFeatureCandidate[] {
+  const out: NormalizedFeatureCandidate[] = []
+  const seen = new Set<string>()
+  for (const c of rawCandidates) {
+    const name = cleanShortText(c.name, 30)
+    if (!name) continue
+    const path = Array.isArray(c.path)
+      ? c.path.map((p) => cleanShortText(p, 30)).filter(Boolean)
+      : []
+    const summary = cleanShortText(c.summary || c.evidence || c.name, 140)
+    if (!summary) continue
+    const type = mapChangeType(c.changeType || 'modified')
+    const key = [
+      type,
+      path.map(normalizeForMatch).join('>'),
+      normalizeForMatch(name),
+      normalizeForMatch(summary),
+    ].join('|')
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      id: `C${chunkIndex}-${out.length + 1}`,
+      path,
+      nodeType: c.nodeType === 'module' ? 'module' : 'feature',
+      type,
+      name,
+      sourceAnchor: cleanShortText(c.sourceAnchor, 60) || undefined,
+      summary,
+      evidence: cleanShortText(c.evidence, 180) || undefined,
+      chunkIndex,
+    })
+    if (out.length >= maxCandidates) break
   }
-}`
+  return out
+}
 
-const EXTRACT_COMPLEMENT_SYSTEM = `你是一名专业的产品功能分析师。
+function buildCompactCandidateJson(candidates: NormalizedFeatureCandidate[], maxCandidates: number): string {
+  return JSON.stringify(
+    candidates.slice(0, maxCandidates).map((c) => ({
+      id: c.id,
+      p: c.path,
+      nt: c.nodeType,
+      t: c.type,
+      n: c.name,
+      a: c.sourceAnchor,
+      s: c.summary,
+      e: c.evidence,
+    })),
+  )
+}
 
-你将收到：
-1. 【待补全结构锚点】：上一轮提取后仍未覆盖的结构锚点
-2. 【上一轮已提取变更】：已有 changes，禁止重复输出
-3. 【合并后的新版基线文档】：完整文档 HTML
-4. 【当前功能树结构】：用于挂靠路径
+function candidatesToFallbackChanges(candidates: NormalizedFeatureCandidate[]): FeatureChangeDto[] {
+  return dedupeChanges(
+    candidates.map((c) => ({
+      path: c.path.length > 0 ? c.path : [c.name],
+      nodeType: c.nodeType,
+      type: c.type,
+      name: c.name,
+      description: c.evidence ? `${c.summary}。依据：${c.evidence}` : c.summary,
+    })),
+  ).filter((c) => c.type !== 'unchanged')
+}
 
-任务要求：
-- 仅输出“补全项”，不要重复已有变更
-- 每个待补全结构锚点都必须在输出中被覆盖，若确无变更则输出 changeType="unchanged"
-- 命名与路径遵循既有功能树，避免同义词模块漂移
+function numericEnv(name: string, fallback: number): number {
+  const n = Number(process.env[name])
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
 
-仅输出 JSON：
-{
-  "changes": [
-    {
-      "path":        ["<模块名>", "<功能名>"],
-      "nodeType":    "module" | "feature",
-      "changeType":  "added" | "modified" | "deleted" | "unchanged",
-      "name":        "<功能名>",
-      "description": "<说明>"
+function splitContentChunks(content: string, maxChars: number): string[] {
+  if (content.length <= maxChars) return [content]
+
+  const sections = content
+    .split(/(?=<h[1-4][^>]*>)/gi)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const chunks: string[] = []
+  let current = ''
+
+  const pushHard = (text: string) => {
+    for (let i = 0; i < text.length; i += maxChars) {
+      chunks.push(text.slice(i, i + maxChars))
     }
-  ]
-}`
+  }
+
+  for (const section of sections.length > 0 ? sections : [content]) {
+    if (section.length > maxChars) {
+      if (current) {
+        chunks.push(current)
+        current = ''
+      }
+      pushHard(section)
+      continue
+    }
+    if (current && current.length + section.length + 2 > maxChars) {
+      chunks.push(current)
+      current = section
+    } else {
+      current = current ? `${current}\n\n${section}` : section
+    }
+  }
+  if (current) chunks.push(current)
+  return chunks
+}
 
 export async function extractFeatureChanges(
   mergedContent: string,
   featureTreeSummary: string,
   coveredFeatures: string[] = [],
+  session?: LlmSessionOptions,
 ): Promise<ExtractResult> {
+  const candidateSystemPrompt = await getPromptTemplateContent('feature.extract.candidate.system')
+  const mergeSystemPrompt = await getPromptTemplateContent('feature.extract.merge.system')
   const structure = buildStructureIndex(mergedContent)
   const coveredText =
     coveredFeatures.length > 0
       ? coveredFeatures.map((f, i) => `${i + 1}. ${f}`).join('\n')
       : '（请根据文档内容自行判断变更范围）'
+  const featureTreeText = featureTreeSummary.slice(0, 20_000)
   const structureText = [
     `章节标题：`,
     ...(structure.titles.length > 0 ? structure.titles.map((t, i) => `${i + 1}. ${t}`) : ['（无）']),
@@ -705,79 +979,103 @@ export async function extractFeatureChanges(
     ...(structure.anchors.length > 0 ? structure.anchors.map((a, i) => `${i + 1}. ${a}`) : ['（无）']),
   ].join('\n')
 
-  const userContent = [
+  const singleRequestMaxChars = numericEnv('KIMI_EXTRACT_SINGLE_MAX_CHARS', DEFAULT_EXTRACT_SINGLE_MAX_CHARS)
+  const chunkChars = numericEnv('KIMI_EXTRACT_CHUNK_CHARS', DEFAULT_EXTRACT_CHUNK_CHARS)
+  const chunkDelayMs = numericEnv('KIMI_EXTRACT_CHUNK_DELAY_MS', 5_000)
+  const chunkRetryAttempts = numericEnv('KIMI_EXTRACT_CHUNK_RETRY_ATTEMPTS', 4)
+  const chunkRetryBaseDelayMs = numericEnv('KIMI_EXTRACT_CHUNK_RETRY_BASE_DELAY_MS', 15_000)
+  const maxCandidatesPerChunk = numericEnv('KIMI_EXTRACT_MAX_CANDIDATES_PER_CHUNK', 24)
+  const maxMergeCandidates = numericEnv('KIMI_EXTRACT_MAX_MERGE_CANDIDATES', 260)
+  const chunks = mergedContent.length > singleRequestMaxChars
+    ? splitContentChunks(mergedContent, chunkChars)
+    : [mergedContent.slice(0, MAX_CHARS_SINGLE)]
+
+  const allCandidates: NormalizedFeatureCandidate[] = []
+  const isChunked = chunks.length > 1
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]
+    const chunkHeader = isChunked
+      ? `【分块说明】当前为第 ${i + 1}/${chunks.length} 个文档分块。请只抽取本分块正文中能直接支撑的候选事实，不要猜测其他分块内容。本分块最多输出 ${maxCandidatesPerChunk} 条候选。`
+      : `【分块说明】当前文档未分块。请抽取候选事实，最多输出 ${maxCandidatesPerChunk} 条候选。`
+    const featureTreePrompt = featureTreeText.trim()
+      ? featureTreeText
+      : '（当前功能树为空，本次通常为基线建库，请从文档中抽取稳定的模块和功能节点）'
+    const structureForChunk = isChunked
+      ? structureText.slice(0, 12_000)
+      : structureText
+    const raw = await callKimiJsonWithRetry<{ candidates: RawFeatureCandidate[] }>(
+      candidateSystemPrompt,
+      [
+        chunkHeader,
+        `\n\n【本次变更涉及的功能范围】\n${coveredText}`,
+        `\n\n【文档结构索引】\n${structureForChunk}`,
+        `\n\n【合并后的新版基线文档${isChunked ? `分块 ${i + 1}/${chunks.length}` : ''}】\n${chunk}`,
+        `\n\n【当前功能树结构】\n${featureTreePrompt}`,
+      ].join(''),
+      isChunked ? `Step4a-候选提取-分块${i + 1}` : 'Step4a-候选提取',
+      0.1,
+      isChunked ? { chunkIndex: i + 1, chunkCount: chunks.length, chunkChars: chunk.length } : undefined,
+      isChunked ? chunkRetryAttempts : 2,
+      chunkRetryBaseDelayMs,
+      session,
+    )
+    const candidates = toFeatureCandidates(raw.candidates, i + 1, maxCandidatesPerChunk)
+    allCandidates.push(...candidates)
+    logger.info(
+      `[KimiDiag] Step4 candidates ${JSON.stringify({
+        chunkIndex: i + 1,
+        chunkCount: chunks.length,
+        candidateCount: candidates.length,
+        totalCandidateCount: allCandidates.length,
+      })}`,
+    )
+    if (isChunked && i < chunks.length - 1) {
+      await sleep(chunkDelayMs)
+    }
+  }
+
+  if (allCandidates.length === 0) {
+    logger.info('[KimiDiag] Step4 no candidates extracted')
+    return { changes: [] }
+  }
+
+  const mergeCandidates = allCandidates.slice(0, maxMergeCandidates)
+  const compactCandidateJson = buildCompactCandidateJson(mergeCandidates, maxMergeCandidates)
+  const mergeContent = [
     `【本次变更涉及的功能范围】\n${coveredText}`,
-    `\n\n【文档结构索引】\n${structureText}`,
-    `\n\n【合并后的新版基线文档】\n${mergedContent.slice(0, MAX_CHARS_SINGLE)}`,
-    `\n\n【当前功能树结构】\n${featureTreeSummary.slice(0, 20_000)}`,
+    `\n\n【当前功能树结构】\n${featureTreeText.trim() ? featureTreeText : '（当前功能树为空）'}`,
+    `\n\n【文档结构索引】\n${structureText.slice(0, 12_000)}`,
+    `\n\n【候选功能事实列表】\n字段说明：id=候选ID，p=建议路径，nt=节点类型，t=变更类型，n=名称，a=来源锚点，s=摘要，e=证据摘录。\n${compactCandidateJson}`,
   ].join('')
 
-  interface RawChange {
-    path: string[]
-    nodeType: string
-    changeType: string
-    name: string
-    description: string
-  }
-
-  const raw = await callKimiJson<{ changes: RawChange[]; coverage?: { coveredAnchors?: string[]; missingAnchors?: string[] } }>(
-    EXTRACT_SYSTEM,
-    userContent,
-    'Step4-功能变更提取',
-    0.1
-  )
-
-  let changes: FeatureChangeDto[] = raw.changes.map((c) => ({
-    path: c.path,
-    nodeType: (c.nodeType as 'module' | 'feature') ?? 'feature',
-    type: mapChangeType(c.changeType),
-    name: c.name,
-    description: c.description,
-  }))
-  changes = dedupeChanges(changes)
-
-  const anchors = uniqLimit([
-    ...coveredFeatures,
-    ...structure.anchors,
-  ], 120)
-  const missingAnchors = anchors.filter((anchor) => {
-    const target = normalizeForMatch(anchor)
-    if (!target) return false
-    return !changes.some((change) => {
-      const joined = [
-        ...(change.path || []),
-        change.name,
-        change.description || '',
-      ].join(' ')
-      const source = normalizeForMatch(joined)
-      return source.includes(target) || target.includes(source)
-    })
-  })
-
-  if (missingAnchors.length > 0) {
-    const complementContent = [
-      `【待补全结构锚点】\n${missingAnchors.map((a, i) => `${i + 1}. ${a}`).join('\n')}`,
-      `\n\n【上一轮已提取变更】\n${JSON.stringify(changes)}`,
-      `\n\n【合并后的新版基线文档】\n${mergedContent.slice(0, MAX_CHARS_SINGLE)}`,
-      `\n\n【当前功能树结构】\n${featureTreeSummary.slice(0, 20_000)}`,
-    ].join('')
-    const complement = await callKimiJson<{ changes: RawChange[] }>(
-      EXTRACT_COMPLEMENT_SYSTEM,
-      complementContent,
-      'Step4b-功能补全提取',
-      0.1
+  try {
+    const merged = await callKimiJsonWithRetry<{ changes: RawExtractChange[] }>(
+      mergeSystemPrompt,
+      mergeContent,
+      'Step4b-全局归并',
+      0.1,
+      {
+        chunkCount: chunks.length,
+        candidateCount: allCandidates.length,
+        usedCandidateCount: mergeCandidates.length,
+        candidateChars: compactCandidateJson.length,
+      },
+      3,
+      15_000,
+      session,
     )
-    const extra = complement.changes.map((c) => ({
-      path: c.path,
-      nodeType: (c.nodeType as 'module' | 'feature') ?? 'feature',
-      type: mapChangeType(c.changeType),
-      name: c.name,
-      description: c.description,
-    }))
-    changes = dedupeChanges([...changes, ...extra])
+    const changes = dedupeChanges(toFeatureChanges(merged.changes))
+    return { changes: changes.filter((c) => c.type !== 'unchanged') }
+  } catch (err) {
+    logger.warn(
+      `[KimiDiag] Step4 merge failed, fallback to local candidate conversion ${JSON.stringify({
+        reason: String(err).slice(0, 300),
+        candidateCount: allCandidates.length,
+      })}`,
+    )
+    return { changes: candidatesToFallbackChanges(mergeCandidates) }
   }
 
-  return { changes: changes.filter((c) => c.type !== 'unchanged') }
 }
 
 
@@ -786,90 +1084,25 @@ export async function extractFeatureChanges(
 // 从合并后的文本中提取业务实体及其相互关系，用于构建知识图谱
 // ─────────────────────────────────────────────────────────────────────────────
 
-const EXTRACT_GRAPH_SYSTEM = `你是一名专业的 Ontology (知识图谱) 数据工程师。
-
-## 任务说明
-请从提供的产品需求文档文本中，提取出核心的业务实体（Entity）以及它们之间的关系（Relation），构建一个类型化、带属性约束的图谱。
-
-## 提取规则
-1. **优先复用已有词汇**：你将收到一份【系统已有词汇表】。在提取 Entity、Feature、State 和 Action 等实体时，**必须优先使用该词汇表中已存在的名称**，避免产生同义词或相似名词。只有当提取的概念是全新的时候，才允许创建新词。
-2. **实体类型 (Entity Types)**：
-   - Action: 用户操作或系统动作（如：退保申请、提交审核）。可带属性：如 \`{"timestamp": "2023-01-01", "outcome": "success"}\`
-   - State: 业务状态（如：已生效、待支付、已退保）。可带属性：如 \`{"is_terminal": true}\`
-   - Entity: 业务对象/名词（如：退款单、电子保函、支付凭证）。可带属性：如 \`{"status": "pending"}\`
-   - Feature: 功能模块名（如：我的保函、保函申请）。可带属性：如 \`{"type": "module"}\`
-   - Person: 参与角色（如：管理员、供应商）。可带属性：如 \`{"role": "admin"}\`
-   - Project: 项目或系统（如：云保平台）。可带属性：如 \`{"status": "active"}\`
-
-3. **关系类型 (Relation Types) 建议（必须使用英文大写，下划线分隔）**：
-   - REQUIRES_STATE (操作需要的前置状态)
-   - TRIGGERS (操作引发的状态变更或动作)
-   - AFFECTS (操作涉及的业务对象)
-   - CONTAINS (模块包含的子模块或功能)
-   - HAS_STATUS (实体拥有的状态)
-   - HAS_OWNER (实体所属的角色)
-
-4. **要求**：
-   - 提取的结构必须包含 \`from\` 和 \`to\` 两个完整实体对象，以及它们之间的 \`relationType\`。
-   - 必须尝试从文本中提取有价值的属性信息并存入 \`properties\` 字典中。如果没有额外属性，可返回空对象 \`{}\`。
-   - 尽量提取核心的主干流程，不要提取无意义的废话。
-
-## 输出格式（仅 JSON，不包含任何额外说明）
-{
-  "relations": [
-    {
-      "from": {
-        "name": "建档申请",
-        "type": "Action",
-        "properties": { "priority": "high" }
-      },
-      "relationType": "REQUIRES_STATE",
-      "to": {
-        "name": "已登录",
-        "type": "State",
-        "properties": { "is_terminal": false }
-      },
-      "properties": { "is_blocking": true }
-    }
-  ]
-}`
-
 export async function extractGraphTriplets(
   content: string,
-  existingEntitiesText: string = ''
+  existingEntitiesText: string = '',
+  session?: LlmSessionOptions,
 ): Promise<{ relations: OntologyRelation[] }> {
+  const systemPrompt = await getPromptTemplateContent('graph.extract.system')
   const userContent = [
     `【系统已有词汇表】\n${existingEntitiesText || '（无）'}\n\n`,
     `【需求文档内容】\n${content.slice(0, MAX_CHARS_SINGLE)}`
   ].join('')
-  return callKimiJson<{ relations: OntologyRelation[] }>(EXTRACT_GRAPH_SYSTEM, userContent, 'Step5-知识图谱提取', 0.1)
+  return callKimiJson<{ relations: OntologyRelation[] }>(systemPrompt, userContent, 'Step5-知识图谱提取', 0.1, undefined, session)
 }
-
-const BASELINE_SYNTHESIS_SYSTEM = `你是一名资深产品需求文档编辑。
-你会收到多个知识分片与已有基线文档。
-请输出一份结构清晰、可直接落地执行的需求文档正文。
-必须遵守：
-1. 只输出文本，不允许输出任何图片标签或图片链接。
-2. 不要省略关键约束、状态流转、角色权限、异常处理。
-3. 同一能力冲突时，优先采用更新日期更近的知识分片。
-仅输出 markdown 正文，不要输出 JSON，不要输出代码块标记。`
-
-const QA_SYSTEM = `你是一名需求知识问答助手。
-你会收到用户问题、候选知识分片、候选结构化事实。
-请输出准确结论，并引用证据。
-若证据不足，必须明确说明不确定点，不得编造。
-仅输出 JSON：
-{
-  "answer": "<回答>",
-  "citations": [
-    { "type": "chunk|fact", "id": "<id>", "reason": "<为什么相关>" }
-  ]
-}`
 
 export async function synthesizeBaselineFromKnowledge(params: {
   existingBaseline: string
   knowledgeUnits: Array<{ logicalChunkKey: string; title: string; content: string }>
+  session?: LlmSessionOptions
 }) {
+  const systemPrompt = await getPromptTemplateContent('baseline.synthesis.system')
   const maxChars = Number(process.env.KIMI_BASELINE_LAYER_MAX_CHARS || 40_000)
   const retryAttempts = Number(process.env.KIMI_BASELINE_RETRY_ATTEMPTS || 3)
   const retryBaseDelayMs = Number(process.env.KIMI_BASELINE_RETRY_BASE_DELAY_MS || 6_000)
@@ -911,13 +1144,14 @@ export async function synthesizeBaselineFromKnowledge(params: {
     ].join('')
     try {
       return await callKimiTextWithRetry(
-        BASELINE_SYNTHESIS_SYSTEM,
+        systemPrompt,
         userContent,
         taskName,
         0.2,
         { chunkCount: group.length, depth },
         retryAttempts > 0 ? retryAttempts : 1,
         retryBaseDelayMs > 0 ? retryBaseDelayMs : 3_000,
+        params.session,
       )
     } catch (err) {
       if (group.length <= 1) throw err
@@ -934,13 +1168,14 @@ export async function synthesizeBaselineFromKnowledge(params: {
         ])}`,
       ].join('')
       return callKimiTextWithRetry(
-        BASELINE_SYNTHESIS_SYSTEM,
+        systemPrompt,
         mergedInput,
         `${taskName}-splitMerge`,
         0.2,
         { chunkCount: group.length, depth, splitFallback: true },
         retryAttempts > 0 ? retryAttempts : 1,
         retryBaseDelayMs > 0 ? retryBaseDelayMs : 3_000,
+        params.session,
       )
     }
   }
@@ -975,13 +1210,14 @@ export async function synthesizeBaselineFromKnowledge(params: {
           continue
         }
         const mergedContent = await callKimiTextWithRetry(
-          BASELINE_SYNTHESIS_SYSTEM,
+          systemPrompt,
           `【已有基线】\n${getBaselineExcerpt(finalContextChars)}\n\n【阶段结果】\n${JSON.stringify(batch)}`,
           `${taskName}-L${level}-${i + 1}`,
           0.2,
           { groupCount: batch.length, reduce: true, level },
           retryAttempts > 0 ? retryAttempts : 1,
           retryBaseDelayMs > 0 ? retryBaseDelayMs : 3_000,
+          params.session,
         )
         mergedResults.push({
           logicalChunkKey: `${taskName}-${level}-${i + 1}`,
@@ -999,13 +1235,14 @@ export async function synthesizeBaselineFromKnowledge(params: {
             continue
           }
           const mergedContent = await callKimiTextWithRetry(
-            BASELINE_SYNTHESIS_SYSTEM,
+            systemPrompt,
             `【已有基线】\n${getBaselineExcerpt(finalContextChars)}\n\n【阶段结果】\n${JSON.stringify(pair)}`,
             `${taskName}-forced-${level}-${Math.floor(i / 2) + 1}`,
             0.2,
             { groupCount: pair.length, reduce: true, level, forcedPairwise: true },
             retryAttempts > 0 ? retryAttempts : 1,
             retryBaseDelayMs > 0 ? retryBaseDelayMs : 3_000,
+            params.session,
           )
           forcedMergedResults.push({
             logicalChunkKey: `${taskName}-forced-${level}-${Math.floor(i / 2) + 1}`,
@@ -1053,17 +1290,40 @@ export async function answerQuestionByKnowledge(params: {
   question: string
   chunks: Array<{ id: string; logicalChunkKey: string; title: string; content: string }>
   facts: Array<{ id: string; subject: string; predicate: string; object: string }>
+  // 可选：接入 ChatSession 的上下文底座
+  sessionContext?: {
+    summary?: string | null
+    recentMessages?: Array<{ role: string; content: string }>
+  }
+  /** 传入 LLM 会话/调试元信息（含 sessionId 时仍会做 auditLlmCall） */
+  llmSession?: LlmSessionOptions
 }) {
+  const systemPrompt = await getPromptTemplateContent('knowledge.qa.system')
+  const historyText = params.sessionContext
+    ? [
+        params.sessionContext.summary ? `【会话长期摘要】\n${params.sessionContext.summary}` : '',
+        params.sessionContext.recentMessages && params.sessionContext.recentMessages.length > 0
+          ? `【最近对话】\n${params.sessionContext.recentMessages
+              .map((m) => `${m.role}: ${String(m.content || '').slice(0, 800)}`)
+              .join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : ''
+
   const userContent = [
+    historyText ? `${historyText}\n\n---分隔线---\n\n` : '',
     `【问题】\n${params.question}`,
     `\n\n【候选知识分片】\n${JSON.stringify(params.chunks)}`,
     `\n\n【候选结构化事实】\n${JSON.stringify(params.facts)}`,
   ].join('')
   return callKimiJson<{ answer: string; citations: Array<{ type: string; id: string; reason: string }> }>(
-    QA_SYSTEM,
+    systemPrompt,
     userContent,
     'KnowledgeQA',
     0.2,
     { chunkCount: params.chunks.length, factCount: params.facts.length },
+    params.llmSession,
   )
 }

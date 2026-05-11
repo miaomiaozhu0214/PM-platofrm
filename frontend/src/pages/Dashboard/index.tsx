@@ -127,11 +127,11 @@ const Dashboard: React.FC = () => {
             
             <div className={styles.card2}>
               <div className={styles.fv3}>
-                <img src={iconDocument} className={styles.icon5} alt="迭代文档总数" />
+                <img src={iconDocument} className={styles.icon5} alt="历史文档总数" />
               </div>
               <div className={styles.fv4}>
                 <div className={styles.paragraph2}>
-                  <p className={styles.text8}>迭代文档总数</p>
+                  <p className={styles.text8}>历史文档总数</p>
                 </div>
                 <div className={styles.paragraph4}>
                   <p className={styles.a5}>{stats?.documentCount || 0}</p>

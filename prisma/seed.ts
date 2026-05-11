@@ -8,17 +8,17 @@ async function main() {
   console.log('🌱 开始数据库初始化...')
 
   // 创建管理员账号
-  const adminPassword = await bcrypt.hash('Admin@123456', 12)
+  const adminPassword = await bcrypt.hash('123456', 12)
   const admin = await prisma.user.upsert({
     where: { username: 'admin' },
-    update: {},
+    update: { passwordHash: adminPassword },
     create: {
       username: 'admin',
       passwordHash: adminPassword,
       role: 'admin',
     },
   })
-  console.log(`✅ 管理员账号已创建: ${admin.username} / Admin@123456`)
+  console.log(`✅ 管理员账号已创建: ${admin.username} / 123456`)
 
   // 创建示例产品线
   const demoProductLine = await prisma.productLine.upsert({
@@ -33,10 +33,10 @@ async function main() {
   console.log(`✅ 示例产品线已创建: ${demoProductLine.name}`)
 
   // 创建示例 PM 账号并关联产品线
-  const pmPassword = await bcrypt.hash('Pm@123456', 12)
+  const pmPassword = await bcrypt.hash('123456', 12)
   const pm = await prisma.user.upsert({
     where: { username: 'pm_demo' },
-    update: {},
+    update: { passwordHash: pmPassword },
     create: {
       username: 'pm_demo',
       passwordHash: pmPassword,
@@ -46,15 +46,15 @@ async function main() {
       },
     },
   })
-  console.log(`✅ 示例 PM 账号已创建: ${pm.username} / Pm@123456`)
+  console.log(`✅ 示例 PM 账号已创建: ${pm.username} / 123456`)
   console.log(`   归属产品线: ${demoProductLine.name}`)
 
   console.log('\n🎉 数据库初始化完成！')
   console.log('┌─────────────────────────────────────────┐')
   console.log('│  账号          密码           角色       │')
   console.log('│─────────────────────────────────────────│')
-  console.log('│  admin         Admin@123456   管理员     │')
-  console.log('│  pm_demo       Pm@123456      产品经理   │')
+  console.log('│  admin         123456         管理员     │')
+  console.log('│  pm_demo       123456         产品经理   │')
   console.log('└─────────────────────────────────────────┘')
 }
 

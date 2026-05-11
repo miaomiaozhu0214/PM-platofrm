@@ -1,6 +1,8 @@
 # 产品线管理平台 — 后端架构与完整 API 文档
 
 > **版本**: v1.1 | **技术栈**: Node.js + TypeScript + Express + Prisma + PostgreSQL + Redis + BullMQ + Socket.IO + Neo4j + Kimi K2.5
+>
+> **说明**：自 v1.2 起，**完整、与当前代码同步的 API 与架构说明**在仓库根目录 `API_DOCS_v1.2.md` 中维护（见该文件头版本号，如 v1.3）。本文件保留 v1.1 结构，便于对照历史；新增路由请以 `API_DOCS_v1.2.md` 与 `src/index.ts` 为准。
 
 ---
 
@@ -166,6 +168,26 @@ User ────────────── UserProductLine ─────�
 解析 / 比对 / 合并 / 提取阶段异常 → [failed] → 可手动重试
 ```
 
+最新上传入口已调整为“先预处理、后手动触发 AI”：
+
+```
+上传文件
+  │
+  ▼
+[preprocessing] 文档转 Markdown + 图片落盘
+  │
+  ├─ 失败 → [failed]，preprocessStatus=failed，记录 preprocessError
+  │
+  ▼
+[waiting_ai] 预处理完成，等待用户点击“开始 AI 处理”
+  │
+  ▼
+POST /documents/:id/start-ai-processing
+  │
+  ▼
+[waiting] → BullMQ → [processing] → Step1/Step2/Step4/Step5
+```
+
 ---
 
 ## 4. Kimi K2.5 分步调用流程
@@ -237,7 +259,7 @@ Authorization: Bearer <token>
 ```json
 {
   "username": "pm_demo",
-  "password": "Pm@123456"
+  "password": "123456"
 }
 ```
 
@@ -459,7 +481,7 @@ Authorization: Bearer <token>
 - `page`: 页码，默认 `1`
 - `pageSize`: 每页数量，默认 `20`
 
-**status 枚举**: `waiting` | `pending_execution` | `processing` | `conflict` | `success` | `failed` | `graph_processing` | `graph_failed`
+**status 枚举**: `waiting` | `pending_execution` | `preprocessing` | `waiting_ai` | `processing` | `conflict` | `success` | `failed` | `graph_processing` | `graph_failed`
 
 **Response 200**:
 ```json
@@ -476,7 +498,10 @@ Authorization: Bearer <token>
         "fileName": "v2.docx",
         "fileUrl": "/uploads/1742440000000_v2.docx",
         "fileType": "docx",
-        "status": "graph_processing",
+        "status": "waiting_ai",
+        "preprocessStatus": "completed",
+        "preprocessedMarkdown": "# 需求文档\n\n...",
+        "preprocessError": null,
         "summary": "补充退款审批能力",
         "errorMessage": null,
         "retryCount": 1,
@@ -514,10 +539,11 @@ Authorization: Bearer <token>
 - `summary`: String（可选）
 
 **流程变更说明**:
-1. 文件同步写入本地 `public/uploads`，并上传至 Kimi Files API。
-2. 数据库创建记录，状态为 `waiting`，保存 `fileId`。
-3. 任务入队。
-4. 返回 201。
+1. 文件同步写入本地 `public/uploads`。
+2. 数据库创建记录，状态为 `preprocessing`，`preprocessStatus=processing`。
+3. 后台异步执行文档预处理：转换 Markdown，提取图片至 `public/uploads/document-assets/{documentId}/images/`，并在 Markdown 中写入 `/uploads/document-assets/{documentId}/images/...`。
+4. 预处理完成后状态变为 `waiting_ai`，不会自动进入 AI Step1。
+5. 用户显式调用 `POST /documents/:id/start-ai-processing` 后才进入原有 BullMQ AI 流水线。
 
 **Response 201**:
 ```json
@@ -525,18 +551,31 @@ Authorization: Bearer <token>
   "success": true,
   "data": {
     "id": "uuid",
-    "status": "waiting",
-    "message": "文档上传成功，已加入处理队列，请稍后查看结果"
+    "status": "preprocessing",
+    "message": "文档上传成功，正在预处理为 Markdown"
   }
 }
 ```
+
+#### POST `/documents/:id/start-ai-processing` — 手动开始 AI 流水线
+
+**说明**:
+- 仅允许在 `preprocessStatus=completed` 且存在 `preprocessedMarkdown` 后调用。
+- 调用后文档先重置为 `waiting` 并进入原有产品线 BullMQ 队列。
+- Worker 优先使用 `preprocessedMarkdown` 作为 Step1 输入；若历史文档没有预处理内容，仍回退到原有 `fileId` 获取内容。
+
+#### POST `/documents/:id/repreprocess` — 重新执行文档预处理
+
+**说明**:
+- 用于预处理失败或需要重新生成 Markdown 的场景。
+- 会将状态重置为 `preprocessing`，并基于当前 `fileUrl` 重新生成 Markdown 与图片资源。
 
 #### PUT `/documents/:id` — 编辑文档并重新进入比对队列
 
 **说明**:
 - 支持修改 `projectName`、`jiraNumbers`、`summary`，也可重新上传文件。
 - 当前仅允许在非 `success`、非 `processing` 状态下编辑。
-- 成功后文档状态会重置为 `waiting` 并重新入队。
+- 若重新上传文件，文档状态会重置为 `preprocessing` 并重新生成 Markdown；仅修改元数据不会自动入队。
 
 #### PUT `/documents/:id/retry` — 重试处理失败的文档
 

@@ -22,6 +22,12 @@ import conflictsRouter from './routes/conflicts'
 import aiTasksRouter from './routes/aiTasks'
 import usersRouter from './routes/users'
 import qaRouter from './routes/qa'
+import chatSessionsRouter from './routes/chatSessions'
+import platformSettingsRouter from './routes/platformSettings'
+import llmPromptDebugLogsRouter from './routes/llmPromptDebugLogs'
+import cursorSdkTestRouter from './routes/cursorSdkTest'
+import featureLibraryAiRouter from './routes/featureLibraryAi'
+import { applyPlatformSettingsToProcessEnv } from './services/platformSettings.service'
 
 // ─── Express App ─────────────────────────────────────────────────────────────
 
@@ -127,6 +133,11 @@ app.use('/api/conflicts', conflictsRouter)
 app.use('/api/ai-tasks', aiTasksRouter)
 app.use('/api/users', usersRouter)
 app.use('/api/qa', qaRouter)
+app.use('/api/chat-sessions', chatSessionsRouter)
+app.use('/api/platform-settings', platformSettingsRouter)
+app.use('/api/llm-prompt-debug-logs', llmPromptDebugLogsRouter)
+app.use('/api/cursor-sdk-test', cursorSdkTestRouter)
+app.use('/api/feature-library-ai', featureLibraryAiRouter)
 
 // 健康检查
 app.get('/health', (_req, res) => {
@@ -144,6 +155,11 @@ app.use(errorHandler as any)
 // ─── 启动 ────────────────────────────────────────────────────────────────────
 
 const PORT = Number(process.env.PORT) || 3000
+
+// 启动时加载平台参数到内存 env（管理员在“平台参数配置”里维护）
+applyPlatformSettingsToProcessEnv().catch(() => {
+  // ignore
+})
 
 httpServer.listen(PORT, '0.0.0.0', () => {
   logger.info(`🚀 服务已启动：http://0.0.0.0:${PORT}`)

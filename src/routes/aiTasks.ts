@@ -22,9 +22,7 @@ import { AuthRequest } from '../types'
 import { NotFoundError, ValidationError, AppError } from '../utils/errors'
 import { logger } from '../utils/logger'
 import { AiTaskStatus, AiTaskType, DocumentStatus } from '@prisma/client'
-import {
-  extractFeatureChanges,
-} from '../services/kimi.service'
+import type { LlmSessionOptions } from '../services/llmSessionAdapter.service'
 import { buildCompareTaskResult, executeCompareWithFallback, handleFirstDocument, runStep4AndFinalize, runStep5AndFinalize } from '../jobs/documentProcessor'
 import { io } from '../index'
 import type { ParseResult } from '../types'
@@ -171,9 +169,24 @@ router.post('/:taskId/retry', async (req: Request, res: Response) => {
   // 先立即响应，再异步执行
   res.json({ success: true, message: '手动重试已触发', data: { taskId: task.id, step: task.type } })
 
+  const retryUserId = req.user!.userId
+  const retryActor = await prisma.user.findUnique({
+    where: { id: retryUserId },
+    select: { username: true },
+  })
+  const retryLlmSession: LlmSessionOptions = {
+    profile: 'chat',
+    injectHistory: false,
+    debugActorUserId: retryUserId,
+    debugActorUsername: retryActor?.username ?? null,
+    debugSource: 'ai-task-retry',
+    debugProductLineId: productLineId,
+    debugDocumentId: task.docId,
+  }
+
   // ── 异步执行（不阻塞 HTTP 响应） ────────────────────────────────────────────
   setImmediate(() => {
-    executeStepRetry(task.docId, productLineId, task.type as AiTaskType, task.id)
+    executeStepRetry(task.docId, productLineId, task.type as AiTaskType, task.id, retryLlmSession)
       .catch((err) => {
         console.error(`[ManualRetry] 手动重试失败 taskId=${task.id}:`, err)
       })
@@ -187,6 +200,7 @@ async function executeStepRetry(
   productLineId: string,
   failedStep: AiTaskType,
   failedTaskId: string,
+  llmSession?: LlmSessionOptions,
 ): Promise<void> {
   const emitProgress = (
     step: AiTaskType,
@@ -267,6 +281,7 @@ async function executeStepRetry(
         productLineId,
         baselineContent,
         parseResult: fakeParseResult,
+        session: llmSession,
       })
       const compareResult = compareExecution.compareResult
 
@@ -296,7 +311,7 @@ async function executeStepRetry(
               docId,
               productLineId,
               items: {
-                create: compareResult.conflicts.map((c) => ({
+                create: compareResult.conflicts.map((c: { description: string; originalText: string; targetText: string }) => ({
                   description:  c.description,
                   originalText: c.originalText,
                   targetText:   c.targetText,
@@ -318,7 +333,15 @@ async function executeStepRetry(
           select: { fileUrl: true },
         })
         const learningContent = await handleFirstDocument(fakeParseResult, docWithFile?.fileUrl)
-        await runStep4AndFinalize(docId, productLineId, learningContent, fakeParseResult.coveredFeatures, undefined, learningContent)
+        await runStep4AndFinalize(
+          docId,
+          productLineId,
+          learningContent,
+          fakeParseResult.coveredFeatures,
+          undefined,
+          learningContent,
+          llmSession,
+        )
         return
       }
 
@@ -326,7 +349,15 @@ async function executeStepRetry(
         compareExecution.step4BaselineReference,
         compareResult.differences,
       )
-      await runStep4AndFinalize(docId, productLineId, step4Input, fakeParseResult.coveredFeatures, undefined, fakeParseResult.content)
+      await runStep4AndFinalize(
+        docId,
+        productLineId,
+        step4Input,
+        fakeParseResult.coveredFeatures,
+        undefined,
+        fakeParseResult.content,
+        llmSession,
+      )
       return
     }
 
@@ -337,7 +368,7 @@ async function executeStepRetry(
       const mergedContent = freshPL?.currentMergedContent ?? ''
       if (!mergedContent) throw new Error('未找到合并后的文档内容')
 
-      await runStep5AndFinalize(docId, productLineId, mergedContent, failedTaskId)
+      await runStep5AndFinalize(docId, productLineId, mergedContent, failedTaskId, llmSession)
       return
     }
 
@@ -355,7 +386,7 @@ async function executeStepRetry(
       if (!mergedContent) throw new Error('未找到合并后的文档内容')
 
       // 调用公共的 Step4 函数（包含进度推送 + 功能树写入 + 释放锁）
-      await runStep4AndFinalize(docId, productLineId, mergedContent, coveredFeatures)
+      await runStep4AndFinalize(docId, productLineId, mergedContent, coveredFeatures, undefined, undefined, llmSession)
       return
     }
   } catch (err) {

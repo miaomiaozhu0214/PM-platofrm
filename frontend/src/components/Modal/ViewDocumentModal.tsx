@@ -67,7 +67,7 @@ const ViewDocumentModal: React.FC<ViewDocumentModalProps> = ({
         <div className={styles.docViewModal}>
           <div className={styles.heading23}>
             <img src={iconDocView} className={styles.icon8} alt="Document" />
-            <p className={styles.text24}>查看迭代文档</p>
+            <p className={styles.text24}>查看历史文档</p>
           </div>
           <div className={styles.button7} onClick={onClose}>
             <img src={iconClose} className={styles.icon9} alt="Close" />

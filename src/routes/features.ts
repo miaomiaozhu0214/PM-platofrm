@@ -23,6 +23,10 @@ function buildTree(
     status: FeatureStatus
     order: number
     createdAt: Date
+    contentBlocks: Array<{
+      id: string; type: any; title: string | null; content: string
+      metadata: any; sourceDocId: string | null; order: number
+    }>
     histories: Array<{
       id: string; docId: string; docName: string
       type: FeatureStatus; description: string; date: Date
@@ -44,6 +48,15 @@ function buildTree(
       order: f.order,
       children: [],
       images: [],
+      contentBlocks: f.contentBlocks.map((block) => ({
+        id: block.id,
+        type: block.type,
+        title: block.title,
+        content: block.content,
+        metadata: block.metadata,
+        sourceDocId: block.sourceDocId,
+        order: block.order,
+      })),
       histories: f.histories.map((h) => ({
         id: h.id,
         docId: h.docId,
@@ -103,6 +116,7 @@ router.get('/', async (req: Request, res: Response) => {
     orderBy: { order: 'asc' },
     include: {
       histories: { orderBy: { date: 'desc' } },
+      contentBlocks: { orderBy: [{ type: 'asc' }, { order: 'asc' }, { createdAt: 'asc' }] },
     },
   })
 
@@ -385,6 +399,120 @@ router.put('/:id', async (req: Request, res: Response) => {
       },
     })
   }
+
+  res.json({ success: true, data: updated })
+})
+
+// ─── 移动/排序功能节点 ───────────────────────────────────────────────────────
+
+const MoveFeatureSchema = z.object({
+  parentId: z.string().uuid().nullable(),
+  index: z.number().int().min(0),
+})
+
+/**
+ * PUT /api/features/:id/move
+ * 拖拽移动节点：支持调整同级顺序，也支持改变父子级关系
+ */
+router.put('/:id/move', async (req: Request, res: Response) => {
+  const body = MoveFeatureSchema.safeParse(req.body)
+  if (!body.success) throw new ValidationError(body.error.message)
+
+  const feature = await prisma.feature.findUnique({ where: { id: req.params.id } })
+  if (!feature || feature.status === FeatureStatus.deleted) throw new NotFoundError('功能节点')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(feature.productLineId)) {
+    throw new AppError('无权移动此功能节点', 403)
+  }
+
+  const { parentId, index } = body.data
+  if (parentId === feature.id) {
+    throw new ValidationError('目标父节点不能是自己')
+  }
+
+  if (parentId) {
+    const parent = await prisma.feature.findFirst({
+      where: {
+        id: parentId,
+        productLineId: feature.productLineId,
+        status: { not: FeatureStatus.deleted },
+      },
+      select: { id: true, parentId: true },
+    })
+    if (!parent) throw new NotFoundError('目标父节点')
+
+    let currentParentId: string | null = parentId
+    while (currentParentId) {
+      if (currentParentId === feature.id) {
+        throw new ValidationError('目标父节点不能是自己的后代节点')
+      }
+      const parentNodeInfo: { parentId: string | null } | null = await prisma.feature.findUnique({
+        where: { id: currentParentId },
+        select: { parentId: true },
+      })
+      if (!parentNodeInfo) throw new NotFoundError('目标父节点不存在')
+      currentParentId = parentNodeInfo.parentId
+    }
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const reorderSiblings = async (siblingParentId: string | null, movingId?: string, insertIndex?: number) => {
+      const siblings = await tx.feature.findMany({
+        where: {
+          productLineId: feature.productLineId,
+          parentId: siblingParentId,
+          status: { not: FeatureStatus.deleted },
+          id: movingId ? { not: movingId } : undefined,
+        },
+        orderBy: [{ order: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        select: { id: true },
+      })
+
+      const orderedIds = siblings.map((item) => item.id)
+      if (movingId && insertIndex !== undefined) {
+        const safeIndex = Math.max(0, Math.min(insertIndex, orderedIds.length))
+        orderedIds.splice(safeIndex, 0, movingId)
+      }
+
+      await Promise.all(
+        orderedIds.map((id, order) =>
+          tx.feature.update({
+            where: { id },
+            data: { order },
+          }),
+        ),
+      )
+    }
+
+    if (feature.parentId !== parentId) {
+      await reorderSiblings(feature.parentId, feature.id)
+    }
+
+    await tx.feature.update({
+      where: { id: feature.id },
+      data: {
+        parentId,
+        status: FeatureStatus.modified,
+      },
+    })
+
+    await reorderSiblings(parentId, feature.id, index)
+
+    const moved = await tx.feature.findUnique({ where: { id: feature.id } })
+    if (!moved) throw new NotFoundError('功能节点')
+
+    await tx.featureHistory.create({
+      data: {
+        featureId: feature.id,
+        docId: feature.id,
+        docName: '手动拖拽',
+        type: FeatureStatus.modified,
+        description: parentId ? `拖拽移动到新的父节点下，排序位置 ${index + 1}` : `拖拽移动为根节点，排序位置 ${index + 1}`,
+      },
+    })
+
+    return moved
+  })
 
   res.json({ success: true, data: updated })
 })

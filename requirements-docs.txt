@@ -1,0 +1,2 @@
+# 文档站点（MkDocs Material），与后端运行时依赖无关
+mkdocs-material>=9.5,<10
