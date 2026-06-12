@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import styles from './EditDocumentModal.module.scss';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 // Icons
 import iconEditDoc from '../../assets/modal/mmwwa8aa-07arccx.svg';
@@ -94,11 +95,7 @@ const EditDocumentModal: React.FC<EditDocumentModalProps> = ({
       onSuccess();
       onClose();
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '更新失败');
-      } else {
-        toast.error('更新失败');
-      }
+      toast.error(getErrorMessage(err, '更新失败'));
     } finally {
       setIsSubmitting(false);
     }

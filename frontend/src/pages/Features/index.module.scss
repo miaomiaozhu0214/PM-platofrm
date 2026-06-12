@@ -357,15 +357,103 @@ p, h1, h2, h3, h4, h5, h6 {
     }
 
     .overviewBlock {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
       border: 1px solid #e2e8f0;
       border-radius: 14px;
       background: #f8fafc;
       padding: 18px;
       min-height: 96px;
-      color: #334155;
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
       font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+
+      &:hover {
+        border-color: #93c5fd;
+        box-shadow: 0 1px 3px rgba(37, 99, 235, 0.12);
+      }
+    }
+
+    .overviewBlockActive {
+      border-color: #2563eb;
+      background: #eff6ff;
+      box-shadow: 0 0 0 1px #2563eb;
+    }
+
+    .overviewBlockTitle {
+      color: #0f172a;
       font-size: 14px;
       font-weight: 600;
+    }
+
+    .overviewBlockExcerpt {
+      color: #64748b;
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 1.5;
+    }
+
+    .overviewBody {
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+      margin-top: 28px;
+      max-height: calc(100vh - 320px);
+      overflow-y: auto;
+      padding-right: 8px;
+    }
+
+    .overviewGroupTitle {
+      margin: 0 0 12px;
+      color: #0f172a;
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .overviewSection {
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      background: #fafafa;
+      padding: 16px 18px;
+      margin-bottom: 12px;
+      cursor: pointer;
+
+      &:last-child {
+        margin-bottom: 0;
+      }
+    }
+
+    .overviewSectionActive {
+      border-color: #2563eb;
+      background: #ffffff;
+    }
+
+    .overviewSectionTitle {
+      margin: 0 0 10px;
+      color: #1e293b;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .overviewSectionContent {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #334155;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+      max-height: 420px;
+      overflow-y: auto;
+    }
+
+    .overviewFootnote {
+      margin-top: 16px;
+      color: #94a3b8;
+      font-size: 12px;
     }
 
     .baselinePageWrap {

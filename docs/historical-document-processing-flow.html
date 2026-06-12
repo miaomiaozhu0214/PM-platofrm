@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>历史文档处理 · Kimi / Cursor 流程说明</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --kimi: #7c3aed;
+      --kimi-soft: #f5f3ff;
+      --cursor: #0d9488;
+      --cursor-soft: #f0fdfa;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --ok: #15803d;
+      --ok-soft: #f0fdf4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      font-size: 15px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      min-height: 100vh;
+    }
+    nav {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.5rem 1rem;
+      background: var(--card);
+      border-right: 1px solid var(--border);
+    }
+    nav h2 {
+      font-size: 0.85rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 0 0 0.75rem;
+    }
+    nav a {
+      display: block;
+      padding: 0.35rem 0.6rem;
+      border-radius: 6px;
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.92rem;
+    }
+    nav a:hover { background: var(--accent-soft); color: var(--accent); }
+    main {
+      max-width: 980px;
+      padding: 2rem 2.5rem 4rem;
+    }
+    h1 {
+      font-size: 1.85rem;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle { color: var(--muted); margin-bottom: 2rem; }
+    h2 {
+      font-size: 1.35rem;
+      margin: 2.5rem 0 1rem;
+      padding-top: 0.5rem;
+      border-top: 1px solid var(--border);
+    }
+    h3 { font-size: 1.1rem; margin: 1.5rem 0 0.75rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      margin: 1rem 0;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      margin-right: 0.35rem;
+    }
+    .badge-kimi { background: var(--kimi-soft); color: var(--kimi); }
+    .badge-cursor { background: var(--cursor-soft); color: var(--cursor); }
+    .badge-api { background: #f1f5f9; color: #475569; }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      margin: 0.75rem 0;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 0.55rem 0.75rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #f1f5f9; font-weight: 600; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.85em;
+      background: #f1f5f9;
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+    }
+    pre {
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 1rem 1.1rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      line-height: 1.5;
+    }
+    .flow {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      margin: 1rem 0;
+    }
+    .flow .step {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .flow .arrow { color: var(--muted); font-size: 1.1rem; }
+    .io-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      margin-top: 0.75rem;
+    }
+    @media (max-width: 800px) {
+      .layout { grid-template-columns: 1fr; }
+      nav { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .io-grid { grid-template-columns: 1fr; }
+      main { padding: 1.25rem; }
+    }
+    .io-box {
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+      font-size: 0.9rem;
+    }
+    .io-in { background: #eff6ff; border: 1px solid #bfdbfe; }
+    .io-out { background: #f0fdf4; border: 1px solid #bbf7d0; }
+    .io-box strong { display: block; margin-bottom: 0.35rem; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    ul { margin: 0.35rem 0; padding-left: 1.2rem; }
+    li { margin: 0.2rem 0; }
+    .callout {
+      border-left: 4px solid var(--warn);
+      background: var(--warn-soft);
+      padding: 0.85rem 1rem;
+      border-radius: 0 8px 8px 0;
+      margin: 1rem 0;
+      font-size: 0.92rem;
+    }
+    .node-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.5rem;
+    }
+    .node-num {
+      width: 1.75rem;
+      height: 1.75rem;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.85rem;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <nav>
+      <h2>目录</h2>
+      <a href="#overview">总览</a>
+      <a href="#paths">两条主路径</a>
+      <a href="#workbench">工作台逐步说明</a>
+      <a href="#node-parse">① 文档解析</a>
+      <a href="#node-compare">② 文档比对</a>
+      <a href="#node-4a">③ 4a 候选提取</a>
+      <a href="#node-4b">④ 4b 全局归并</a>
+      <a href="#node-commit">⑤ 确认写入</a>
+      <a href="#node-graph">⑥ 图谱提取</a>
+      <a href="#auto">自动流水线</a>
+      <a href="#pitfalls">常见踩坑</a>
+    </nav>
+
+    <main>
+      <h1>历史文档处理 · Kimi / Cursor 流程说明</h1>
+      <p class="subtitle">
+        页面：<code>历史文档处理</code>（<code>frontend/src/pages/Iterations/index.tsx</code>）<br />
+        后端路由：<code>src/routes/documents.ts</code> · 提示词：<code>src/services/promptTemplates.service.ts</code><br />
+        文档生成时间：2026-05-17
+      </p>
+
+      <section id="overview" class="card">
+        <h2 style="margin-top:0;border:none;padding-top:0">总览</h2>
+        <p>系统对「历史需求文档」提供<strong>两套并行能力</strong>：</p>
+        <ol>
+          <li><strong>工作台手动链路</strong>：在文档工作台里逐步点击按钮，每步可分别选 Kimi 或 Cursor，<strong>默认不写功能库</strong>，4b 后需再点「确认写入」。</li>
+          <li><strong>原有 AI 流水线</strong>：文档列表在 <code>waiting_ai</code> 时点播放图标，或工作台「图谱」步骤点「开始原有 AI 流水线」，由 BullMQ 队列自动跑完全部步骤并<strong>直接落库</strong>（无 4a/4b 拆分、无确认写入）。</li>
+        </ol>
+        <div class="flow">
+          <span class="step">预处理 Markdown</span>
+          <span class="arrow">→</span>
+          <span class="step">解析</span>
+          <span class="arrow">→</span>
+          <span class="step">比对</span>
+          <span class="arrow">→</span>
+          <span class="step">4a</span>
+          <span class="arrow">→</span>
+          <span class="step">4b</span>
+          <span class="arrow">→</span>
+          <span class="step">确认写入</span>
+          <span class="arrow">→</span>
+          <span class="step">图谱（可选）</span>
+        </div>
+      </section>
+
+      <section id="paths">
+        <h2>两条主路径对照</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>维度</th>
+              <th>工作台（Kimi / Cursor 双按钮）</th>
+              <th>原有 AI 流水线（队列）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>入口</td>
+              <td>打开「历史文档处理工作台」</td>
+              <td>列表操作列播放按钮；或工作台图谱步骤「开始原有 AI 流水线」</td>
+            </tr>
+            <tr>
+              <td>触发 API</td>
+              <td><code>POST /api/documents/:id/workbench/*</code></td>
+              <td><code>POST /api/documents/:id/start-ai-processing</code></td>
+            </tr>
+            <tr>
+              <td>解析引擎</td>
+              <td>Kimi API 或 Cursor SDK（用户选）</td>
+              <td>固定 <code>parseDocumentContent</code>（Kimi）</td>
+            </tr>
+            <tr>
+              <td>比对引擎</td>
+              <td>Kimi：<code>compareDocuments</code>；Cursor：<code>compareDocumentsWithCursor</code></td>
+              <td><code>executeCompareWithFallback</code>（优先 Cursor 比对）</td>
+            </tr>
+            <tr>
+              <td>功能提取</td>
+              <td>拆成 4a + 4b 两步</td>
+              <td>一步 <code>extractFeatureChanges</code>（旧逻辑）</td>
+            </tr>
+            <tr>
+              <td>写功能库</td>
+              <td>仅 <code>commit-extract</code> 后写入</td>
+              <td>Step4 结束自动 <code>finalizeFeatureExtractionAndPersistKnowledge</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="workbench">
+        <h2>工作台：按钮与接口速查</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>步骤</th>
+              <th>主按钮（Cursor）</th>
+              <th>次按钮（Kimi）</th>
+              <th>HTTP 接口</th>
+              <th>默认输入（已锁定项不可改）</th>
+              <th>是否落库</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>文档解析</td>
+              <td>用 Cursor SDK 执行文档解析</td>
+              <td>用原有 Kimi 路径解析</td>
+              <td><code>.../workbench/parse-with-cursor</code><br /><code>.../workbench/parse-with-kimi</code></td>
+              <td><code>preprocessed-markdown</code>（可选，未锁定）</td>
+              <td>否，仅存 AiTask</td>
+            </tr>
+            <tr>
+              <td>文档比对</td>
+              <td>用 Cursor SDK 执行文档比对</td>
+              <td>用原有 Kimi 路径比对</td>
+              <td><code>.../workbench/compare-with-cursor</code><br /><code>.../workbench/compare-with-kimi</code></td>
+              <td>默认 <code>parse-latest</code></td>
+              <td>否，仅存 AiTask</td>
+            </tr>
+            <tr>
+              <td>4a 候选提取</td>
+              <td>用 Cursor SDK 执行 4a 候选提取</td>
+              <td>用 Kimi 执行 4a 候选提取</td>
+              <td><code>.../workbench/extract-candidates-with-cursor</code><br /><code>.../workbench/extract-candidates-with-kimi</code></td>
+              <td><strong>锁定</strong> <code>parse-latest</code></td>
+              <td>否，AiTask phase=candidate</td>
+            </tr>
+            <tr>
+              <td>4b 全局归并</td>
+              <td>用 Cursor SDK 执行 4b 全局归并</td>
+              <td>用 Kimi 执行 4b 全局归并</td>
+              <td><code>.../workbench/merge-candidates-with-cursor</code><br /><code>.../workbench/merge-candidates-with-kimi</code></td>
+              <td><strong>锁定</strong> <code>extract-candidates-latest</code></td>
+              <td>否；返回 commitPreview</td>
+            </tr>
+            <tr>
+              <td>确认写入</td>
+              <td colspan="2">确认写入功能库与知识快照</td>
+              <td><code>.../workbench/commit-extract</code></td>
+              <td>4b 的 taskId + targetSelections</td>
+              <td><strong>是</strong></td>
+            </tr>
+            <tr>
+              <td>图谱提取</td>
+              <td colspan="2">独立执行接口待接入</td>
+              <td>无 workbench 接口</td>
+              <td>—</td>
+              <td>仅队列链路</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="callout">
+          已废弃：<code>extract-with-cursor</code>、<code>extract-with-kimi</code>（整段提取）会返回错误，提示改用 4a/4b。
+        </p>
+      </section>
+
+      <!-- Node 1: Parse -->
+      <section id="node-parse" class="card">
+        <div class="node-header">
+          <span class="node-num">1</span>
+          <h3 style="margin:0">文档解析</h3>
+          <span class="badge badge-api">document.parse.system</span>
+        </div>
+        <p><strong>任务说明（提示词）</strong>：识别文档为 full / partial，输出摘要、涉及功能范围、顶层章节。</p>
+
+        <table>
+          <tr><th>引擎</th><th>调用方式</th></tr>
+          <tr>
+            <td><span class="badge badge-kimi">Kimi</span></td>
+            <td><code>parseDocumentContent</code> → <code>callKimiJson</code></td>
+          </tr>
+          <tr>
+            <td><span class="badge badge-cursor">Cursor</span></td>
+            <td><code>runCursorSdkOneShotWithPrompt</code>，再 <code>parseWorkbenchParseJson</code></td>
+          </tr>
+        </table>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入（User Content）</strong>
+            <ul>
+              <li><code>【文档类型约束】</code>：产品线首份文档 → <code>full</code>，后续 → <code>partial</code>（系统规则，非模型推断）</li>
+              <li><code>请解析以下文档内容：</code> + 所选输入产物拼接文本（默认：预处理 Markdown，上限约 15 万字符）</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出（JSON → AiTask）</strong>
+            <pre>{
+  "provider": "kimi" | "cursor",
+  "docType": "full" | "partial",
+  "summary": "不超过100字摘要",
+  "coveredFeatures": ["功能名1", "功能名2"],
+  "sections": ["章节标题1", "章节标题2"]
+}</pre>
+            <p style="margin:0.5rem 0 0;font-size:0.88rem">Kimi 路径额外在服务端保留完整 <code>content</code>（清洗后的原文）；工作台试验<strong>不写</strong>正式流水线字段。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Node 2: Compare -->
+      <section id="node-compare" class="card">
+        <div class="node-header">
+          <span class="node-num">2</span>
+          <h3 style="margin:0">文档比对</h3>
+          <span class="badge badge-api">document.compare.system</span>
+        </div>
+        <p><strong>任务说明</strong>：在基线（或知识分片）与迭代文档之间识别<strong>冲突 conflicts</strong> 与<strong>差异 differences</strong>。partial 文档只在 coveredFeatures 范围内比对。</p>
+
+        <table>
+          <tr><th>引擎</th><th>实现差异</th></tr>
+          <tr>
+            <td><span class="badge badge-kimi">Kimi</span></td>
+            <td><code>compareDocuments</code> → Kimi API</td>
+          </tr>
+          <tr>
+            <td><span class="badge badge-cursor">Cursor</span></td>
+            <td><code>compareDocumentsWithCursor</code> → Cursor SDK（同一套 system 提示词，不同推理引擎）</td>
+          </tr>
+        </table>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入（buildCompareUserContent）</strong>
+            <ul>
+              <li><code>【迭代文档类型】</code> full / partial（来自解析结果或输入产物 JSON）</li>
+              <li><code>【迭代文档涉及的功能范围】</code> coveredFeatures 列表</li>
+              <li><code>【Neo4j知识图谱提示】</code>（队列链路可能有；工作台一般无）</li>
+              <li><code>【基线版本文档】</code> 或 <code>【历史知识分片】</code>：产品线 <code>currentMergedContent</code>（HTML→Markdown 规整，最多约 15 万字符）</li>
+              <li><code>【迭代文档】</code>：所选输入拼接（默认 parse-latest 的 JSON/文本，最多约 10 万字符）</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出（JSON → AiTask）</strong>
+            <pre>{
+  "provider": "kimi" | "cursor",
+  "hasConflict": true | false,
+  "conflicts": [{
+    "featurePath": "模块 > 功能",
+    "description": "矛盾说明",
+    "originalText": "基线摘录",
+    "targetText": "迭代摘录"
+  }],
+  "differences": [{
+    "featurePath": "...",
+    "section": "章节名",
+    "type": "added|modified|deleted",
+    "originalText": "...",
+    "targetText": "...",
+    "description": "变更描述"
+  }],
+  "compareMode": "full_baseline" | "knowledge_chunks" | ...,
+  "confidence": "high" | "medium" | ...
+}</pre>
+          </div>
+        </div>
+        <p class="callout"><strong>注意</strong>：4a 已锁定为 <code>parse-latest</code>，不再使用比对 JSON 作为 4a 输入。若历史上用 compare 结果跑 4a，会抽出 hasConflict、compareMode 等元数据而非业务功能。</p>
+      </section>
+
+      <!-- Node 3: 4a -->
+      <section id="node-4a" class="card">
+        <div class="node-header">
+          <span class="node-num">3</span>
+          <h3 style="margin:0">4a 候选提取</h3>
+          <span class="badge badge-api">feature.extract.candidate.system</span>
+          <span class="badge badge-warn">输入已锁定 parse-latest</span>
+        </div>
+        <p><strong>任务说明</strong>：从文档分块中抽取「候选功能事实」，不生成最终功能树。</p>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入（buildFeatureCandidateUserContent）</strong>
+            <ul>
+              <li><code>【分块说明】</code> 第 i/n 块，每块最多 N 条候选</li>
+              <li><code>【本次变更涉及的功能范围】</code> 来自解析 coveredFeatures</li>
+              <li><code>【文档结构索引】</code> 章节标题 + 结构锚点（从正文抽取）</li>
+              <li><code>【合并后的新版基线文档分块】</code> 实际为 <strong>parse-latest 全文</strong>（长文按约 3.5 万字符分块）</li>
+              <li><code>【当前功能树结构】</code> 产品线现有功能路径摘要（最多约 2 万字符）</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出（JSON → AiTask，phase=candidate）</strong>
+            <pre>{
+  "provider": "kimi" | "cursor",
+  "phase": "candidate",
+  "candidates": [{
+    "id": "cand-...",
+    "path": ["模块", "功能"],
+    "nodeType": "module" | "feature",
+    "type": "added|modified|deleted",
+    "name": "功能名",
+    "sourceAnchor": "章节锚点",
+    "summary": "候选摘要",
+    "evidence": "正文依据摘录",
+    "chunkIndex": 1
+  }],
+  "chunkCount": 1,
+  "coveredFeatures": [...]
+}</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Node 4: 4b -->
+      <section id="node-4b" class="card">
+        <div class="node-header">
+          <span class="node-num">4</span>
+          <h3 style="margin:0">4b 全局归并</h3>
+          <span class="badge badge-api">feature.extract.merge.system</span>
+          <span class="badge badge-warn">输入已锁定 extract-candidates-latest</span>
+        </div>
+        <p><strong>任务说明</strong>：将多个分块的候选事实归并为可入库的 <code>changes</code> 列表；只能基于候选列表，不得引入候选外事实。</p>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入（buildFeatureMergeUserContent）</strong>
+            <ul>
+              <li><code>【本次变更涉及的功能范围】</code></li>
+              <li><code>【当前功能树结构】</code></li>
+              <li><code>【文档结构索引】</code></li>
+              <li><code>【候选功能事实列表】</code> 紧凑 JSON（id, p=path, nt, t, n, a, s, e）</li>
+              <li>另附：与 4a 相同的 <code>selectedContent</code>（parse 全文）用于构建 structureText</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出（JSON → AiTask，phase=merge）</strong>
+            <pre>{
+  "provider": "kimi" | "cursor",
+  "phase": "merge",
+  "changes": [{
+    "path": ["模块", "功能"],
+    "nodeType": "module" | "feature",
+    "type": "added|modified|deleted",
+    "name": "功能名",
+    "description": "归并后说明（≤220字）"
+  }],
+  "committed": false
+}</pre>
+            <p style="margin:0.5rem 0 0">同时返回 <code>commitPreview</code>：目标匹配、候选父节点、内容块预览、风险提示（<strong>仍未写库</strong>）。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Node 5: Commit -->
+      <section id="node-commit" class="card">
+        <div class="node-header">
+          <span class="node-num">5</span>
+          <h3 style="margin:0">确认写入</h3>
+          <span class="badge badge-ok">唯一写库入口（工作台）</span>
+        </div>
+        <p><strong>无 LLM 提示词</strong>：纯后端逻辑，将 4b 的 changes 应用到功能库。</p>
+
+        <table>
+          <tr><th>前台按钮</th><td>确认写入功能库与知识快照</td></tr>
+          <tr><th>接口</th><td><code>POST /api/documents/:id/workbench/commit-extract</code></td></tr>
+          <tr><th>请求体</th><td><code>taskId</code>（4b 成功 AiTask）、<code>targetSelections</code>（modified 项的目标功能 ID）、<code>inputs</code></td></tr>
+          <tr><th>核心函数</th><td><code>finalizeFeatureExtractionAndPersistKnowledge</code> → <code>applyFeatureChanges</code></td></tr>
+        </table>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入</strong>
+            <ul>
+              <li>4b AiTask.result 中的 <code>changes[]</code></li>
+              <li>用户为每条 modified 选择的 targetFeatureId</li>
+              <li>sourceContent：用于生成知识分片</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出 / 副作用</strong>
+            <ul>
+              <li>创建/更新/删除 <code>Feature</code> 节点（added 挂到平台根下）</li>
+              <li>写入 <code>FeatureContentBlock</code></li>
+              <li>写入 <code>FeatureHistory</code>、<code>KnowledgeChunk</code></li>
+              <li>更新产品线合并基线（视实现）</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Node 6: Graph -->
+      <section id="node-graph" class="card">
+        <div class="node-header">
+          <span class="node-num">6</span>
+          <h3 style="margin:0">图谱提取</h3>
+          <span class="badge badge-api">graph.extract.system</span>
+        </div>
+        <p>工作台<strong>未接入</strong>独立按钮；仅在自动流水线 Step5 执行。</p>
+
+        <div class="io-grid">
+          <div class="io-box io-in">
+            <strong>输入</strong>
+            <ul>
+              <li><code>【系统已有词汇表】</code> Neo4j 已有实体名（优先复用）</li>
+              <li>需求文档正文（Step4 后的合并内容或解析内容）</li>
+            </ul>
+          </div>
+          <div class="io-box io-out">
+            <strong>输出</strong>
+            <pre>{
+  "relations": [{
+    "from": { "name", "type", "properties" },
+    "relationType": "REQUIRES_STATE|TRIGGERS|...",
+    "to": { "name", "type", "properties" },
+    "properties": {}
+  }]
+}</pre>
+            <p style="margin:0.5rem 0 0">写入 Neo4j 知识图谱。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Auto pipeline -->
+      <section id="auto">
+        <h2>原有 AI 流水线（队列自动执行）</h2>
+        <div class="card">
+          <p><strong>触发</strong>：<code>POST /api/documents/:id/start-ai-processing</code> → <code>enqueueDocumentJob</code> → <code>documentProcessor.ts</code></p>
+
+          <div class="flow" style="margin-top:1rem">
+            <span class="step">Step1 parse<br/><small>Kimi</small></span>
+            <span class="arrow">→</span>
+            <span class="step">Step2 compare<br/><small>Cursor 优先</small></span>
+            <span class="arrow">→</span>
+            <span class="step">冲突? 暂停</span>
+            <span class="arrow">→</span>
+            <span class="step">Step4 extract<br/><small>Kimi 一步式</small></span>
+            <span class="arrow">→</span>
+            <span class="step">自动落库</span>
+            <span class="arrow">→</span>
+            <span class="step">Step5 graph<br/><small>Kimi</small></span>
+          </div>
+
+          <table style="margin-top:1rem">
+            <thead>
+              <tr><th>步骤</th><th>提示词 Key</th><th>引擎</th><th>是否用户确认</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>解析</td>
+                <td><code>document.parse.system</code></td>
+                <td>Kimi</td>
+                <td>否</td>
+              </tr>
+              <tr>
+                <td>比对</td>
+                <td><code>document.compare.system</code></td>
+                <td>Cursor（<code>executeCompareWithFallback</code>）</td>
+                <td>冲突时停队列、建工单</td>
+              </tr>
+              <tr>
+                <td>功能提取</td>
+                <td>4a+4b 合并为 <code>extractFeatureChanges</code></td>
+                <td>Kimi</td>
+                <td>否，直接写库</td>
+              </tr>
+              <tr>
+                <td>图谱</td>
+                <td><code>graph.extract.system</code></td>
+                <td>Kimi</td>
+                <td>否</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <p>单步重试：<code>POST /api/documents/:id/steps/:step/retry</code>，<code>step</code> 为 parse | compare | extract | graph。</p>
+        </div>
+      </section>
+
+      <section id="pitfalls">
+        <h2>常见踩坑</h2>
+        <div class="card">
+          <ul>
+            <li><strong>只跑 4b 不点确认写入</strong>：功能库不会有任何变化，只有 AiTask 和预览。</li>
+            <li><strong>4a 曾误用 compare-latest</strong>：会把比对元数据当业务文档，4b 产出异常结构；现已锁定为 parse-latest。</li>
+            <li><strong>平台页签看不到功能</strong>：节点若挂在「项目概述 / PC端」等顶层而非「云租前台 / 云租APP」等平台根下，平台视图为空；确认写入时 added 会按平台根归类。</li>
+            <li><strong>工作台 vs 队列两套逻辑</strong>：不要混用——队列跑完的 extract 已落库，工作台还需单独 commit。</li>
+            <li><strong>Kimi 与 Cursor 比对</strong>：同一提示词、不同引擎，结论可能不一致；队列比对固定走 Cursor 路径。</li>
+          </ul>
+        </div>
+      </section>
+
+      <p style="color:var(--muted);font-size:0.88rem;margin-top:3rem">
+        提示词可在「平台设置 → 提示词模板」中在线修改，Key 见上文 badge。<br />
+        源码：PM-Platform-AI · 本页为只读说明文档，打开方式：浏览器直接打开本 HTML 文件。
+      </p>
+    </main>
+  </div>
+</body>
+</html>

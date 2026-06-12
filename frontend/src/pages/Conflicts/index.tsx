@@ -4,6 +4,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import Sidebar from '../../components/Sidebar';
 import styles from './index.module.scss';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 // Import icons
 import iconTitle from '../../assets/conflicts/mmyq9smn-pi94mpd.svg';
@@ -197,11 +198,7 @@ const Conflicts: React.FC = () => {
       }
     } catch (err: unknown) {
       console.error(err);
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '忽略失败');
-      } else {
-        toast.error('忽略失败');
-      }
+      toast.error(getErrorMessage(err, '忽略失败'));
     } finally {
       setSubmittingItemId(null);
     }
@@ -230,11 +227,7 @@ const Conflicts: React.FC = () => {
       }
     } catch (err: unknown) {
       console.error(err);
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '提交失败');
-      } else {
-        toast.error('提交失败');
-      }
+      toast.error(getErrorMessage(err, '提交失败'));
     } finally {
       setSubmittingItemId(null);
     }

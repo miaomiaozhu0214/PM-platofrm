@@ -47,7 +47,7 @@ import { Queue, Worker, Job } from 'bullmq'
 import IORedis from 'ioredis'
 import { prisma } from '../utils/prisma'
 import { logger } from '../utils/logger'
-import { DocumentStatus, AiTaskType, AiTaskStatus, FeatureStatus, FeatureType } from '@prisma/client'
+import { DocumentStatus, AiTaskType, AiTaskStatus, FeatureContentBlockType, FeatureStatus, FeatureType, ProductLinePlatform } from '@prisma/client'
 import { writeOntologyToNeo4j, getRelatedEntities, clearProductLineGraph, getAllEntitiesSummary } from '../utils/neo4j'
 import {
   parseDocumentContent,
@@ -794,8 +794,14 @@ export async function runStep4AndFinalize(
       payload: { changeCount: extractResult.changes.length },
     })
 
-    const sourceContent = (knowledgeSourceContent && knowledgeSourceContent.trim()) ? knowledgeSourceContent : step4Content
-    await applyFeatureChanges(docId, productLineId, sourceContent, extractResult.changes as any)
+    await finalizeFeatureExtractionAndPersistKnowledge({
+      docId,
+      productLineId,
+      sourceContent: step4Content,
+      knowledgeSourceContent,
+      changes: extractResult.changes,
+      sourceTaskId: extractTaskId,
+    })
   } catch (err) {
     logger.error(`[Job] Step4 提取失败 docId=${docId}:`, err)
     if (extractTaskId) {
@@ -808,121 +814,670 @@ export async function runStep4AndFinalize(
 
 // ─── 写入功能变更 + 更新产品线 ───────────────────────────────────────────────
 
+type FeatureExtractionFinalizeChange = {
+  path: string[]
+  nodeType?: 'module' | 'feature'
+  type: FeatureStatus | 'added' | 'modified' | 'deleted' | 'unchanged'
+  name: string
+  description?: string | null
+  contentUpdates?: FeatureContentBlockUpdate[]
+}
+
+type FeatureContentBlockUpdate = {
+  blockType?: FeatureContentBlockType | 'overview' | 'screenshot' | 'rule' | 'field' | 'api'
+  operation?: 'append' | 'replace' | 'delete'
+  title?: string | null
+  content?: string | null
+  targetHint?: string | null
+  evidence?: string | null
+  reason?: string | null
+}
+
+type NormalizedFeatureExtractionChange = {
+  path: string[]
+  nodeType?: 'module' | 'feature'
+  type: FeatureStatus
+  name: string
+  description: string
+  contentUpdates: Array<{
+    blockType: FeatureContentBlockType
+    operation: 'append' | 'replace' | 'delete'
+    title?: string | null
+    content: string
+    targetHint?: string | null
+    evidence?: string | null
+    reason?: string | null
+  }>
+}
+
+type FeatureTargetSelection = {
+  changeIndex: number
+  featureId?: string
+  createNew?: boolean
+}
+
+type ResolverFeature = {
+  id: string
+  parentId: string | null
+  name: string
+  description: string | null
+  type: FeatureType
+  status: FeatureStatus
+  contentBlocks: Array<{
+    id: string
+    type: FeatureContentBlockType
+    title: string | null
+    content: string
+    metadata?: unknown | null
+    order: number
+  }>
+}
+
+function normalizeFeatureExtractionChanges(changes: FeatureExtractionFinalizeChange[]): NormalizedFeatureExtractionChange[] {
+  return changes
+    .filter((change) => change.type !== FeatureStatus.unchanged)
+    .map((change) => ({
+      path: change.path,
+      nodeType: change.nodeType,
+      type: change.type as FeatureStatus,
+      name: change.name,
+      description: change.description || change.name,
+      contentUpdates: normalizeContentUpdates(change),
+    }))
+}
+
+function normalizeContentUpdates(change: FeatureExtractionFinalizeChange): NormalizedFeatureExtractionChange['contentUpdates'] {
+  const updates: NormalizedFeatureExtractionChange['contentUpdates'] = []
+  for (const update of change.contentUpdates || []) {
+    const blockType = normalizeBlockType(update.blockType)
+    if (!blockType) continue
+    const normalized = {
+      blockType,
+      operation: update.operation || 'append',
+      title: update.title ?? null,
+      content: (update.content || change.description || change.name).trim(),
+      targetHint: update.targetHint ?? null,
+      evidence: update.evidence ?? null,
+      reason: update.reason ?? null,
+    }
+    if (normalized.operation === 'delete' || normalized.content.length > 0) {
+      updates.push(normalized)
+    }
+  }
+
+  if (updates.length > 0) return updates
+  const fallback = (change.description || change.name).trim()
+  if (!fallback) return []
+  return [{
+    blockType: FeatureContentBlockType.rule,
+    operation: 'append',
+    title: '规则说明',
+    content: fallback,
+    targetHint: null,
+    evidence: null,
+    reason: '模型未返回结构化内容块，已按规则说明追加处理',
+  }]
+}
+
+function normalizeBlockType(type?: FeatureContentBlockUpdate['blockType'] | null): FeatureContentBlockType | null {
+  if (!type) return FeatureContentBlockType.rule
+  if (Object.values(FeatureContentBlockType).includes(type as FeatureContentBlockType)) {
+    return type as FeatureContentBlockType
+  }
+  return null
+}
+
+function blockTypeLabel(type: FeatureContentBlockType) {
+  if (type === FeatureContentBlockType.rule) return '规则说明'
+  if (type === FeatureContentBlockType.field) return '字段清单'
+  if (type === FeatureContentBlockType.api) return '接口'
+  if (type === FeatureContentBlockType.screenshot) return '效果图'
+  return '概述'
+}
+
+function normalizeSearchText(text: string) {
+  return text.toLowerCase().replace(/\s+/g, '')
+}
+
+function compactPreviewText(text: string | null | undefined, maxChars = 260) {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim()
+  return normalized.length > maxChars ? `${normalized.slice(0, maxChars)}...` : normalized
+}
+
+function isDeletedContentBlock(block: { metadata?: unknown | null }) {
+  return Boolean(
+    block.metadata
+      && typeof block.metadata === 'object'
+      && 'deleted' in block.metadata
+      && (block.metadata as { deleted?: unknown }).deleted,
+  )
+}
+
+function splitFeatureKeywords(input: string): string[] {
+  const raw = input
+    .replace(/[，。！？、；：,.!?;:()[\]{}"'`~@#$%^&*+=|\\/<>《》【】（）]/g, ' ')
+    .split(/\s+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  const keywords = new Set<string>()
+  for (const item of raw) {
+    if (item.length >= 2) keywords.add(item)
+    const chineseParts = item.match(/[\u4e00-\u9fa5]{2,}/g) || []
+    for (const part of chineseParts) {
+      keywords.add(part)
+      if (part.length >= 4) {
+        for (let size = 2; size <= Math.min(6, part.length); size += 1) {
+          for (let i = 0; i <= part.length - size; i += 1) {
+            keywords.add(part.slice(i, i + size))
+          }
+        }
+      }
+    }
+  }
+  return Array.from(keywords).slice(0, 80)
+}
+
+const PLATFORM_LABELS: Record<ProductLinePlatform, string> = {
+  yunlian_front: '云链前台',
+  yunzu_front: '云租前台',
+  yunzu_app: '云租APP',
+  middle_platform: '中台',
+  yunlian_back: '云链后台',
+  yunzu_back: '云租后台',
+  lianxin: '链信',
+  lianxin_app: '链信APP',
+}
+
+const PLATFORM_ALIASES: Record<ProductLinePlatform, string[]> = {
+  yunlian_front: ['云链前台', '云链web前台', '云链 web 前台', 'PC端', 'PC', '前台'],
+  yunzu_front: ['云租前台', '云租web前台', '云租 web 前台', 'PC端', 'PC', '前台'],
+  yunzu_app: ['云租APP', '云租 App', '云租app', 'APP端', 'APP', '移动端'],
+  middle_platform: ['中台', '业务中台', '中台系统'],
+  yunlian_back: ['云链后台', '云链web后台', '云链 web 后台', '后台', '管理后台'],
+  yunzu_back: ['云租后台', '云租web后台', '云租 web 后台', '后台', '管理后台'],
+  lianxin: ['链信'],
+  lianxin_app: ['链信APP', '链信 App', '链信app', 'APP端', 'APP', '移动端'],
+}
+
+function normalizePlatformText(value: string) {
+  return value.toLowerCase().replace(/[\s\-_>／/\\（）()]/g, '')
+}
+
+function pathStartsWithPlatform(path: string[], platforms: ProductLinePlatform[]) {
+  const first = normalizePlatformText(path[0] || '')
+  if (!first) return false
+  return platforms.some((platform) => (
+    [PLATFORM_LABELS[platform], ...PLATFORM_ALIASES[platform]].some((alias) => {
+      const normalizedAlias = normalizePlatformText(alias)
+      return first.includes(normalizedAlias) || normalizedAlias.includes(first)
+    })
+  ))
+}
+
+function inferPlatformForChange(
+  change: NormalizedFeatureExtractionChange,
+  platforms: ProductLinePlatform[],
+): ProductLinePlatform | null {
+  if (platforms.length === 0) return null
+  const text = normalizePlatformText([
+    change.path.join(' '),
+    change.name,
+    change.description,
+    ...change.contentUpdates.flatMap((update) => [update.title || '', update.content, update.targetHint || '', update.evidence || '', update.reason || '']),
+  ].join(' '))
+
+  const score = (platform: ProductLinePlatform) => PLATFORM_ALIASES[platform].reduce((sum, alias) => {
+    const normalizedAlias = normalizePlatformText(alias)
+    return normalizedAlias && text.includes(normalizedAlias) ? sum + normalizedAlias.length : sum
+  }, 0)
+
+  const ranked = platforms
+    .map((platform) => ({ platform, score: score(platform) }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+
+  if (ranked[0]) return ranked[0].platform
+  return platforms[0]
+}
+
+function withPlatformRootPath(
+  change: NormalizedFeatureExtractionChange,
+  platforms: ProductLinePlatform[],
+): NormalizedFeatureExtractionChange {
+  if (pathStartsWithPlatform(change.path, platforms)) return change
+  const platform = inferPlatformForChange(change, platforms)
+  if (!platform) return change
+  return { ...change, path: [PLATFORM_LABELS[platform], ...change.path] }
+}
+
+export async function buildFeatureExtractionCommitPreview(params: {
+  productLineId: string
+  changes: FeatureExtractionFinalizeChange[]
+}) {
+  const [productLine, allFeatures] = await Promise.all([
+    prisma.productLine.findUnique({ where: { id: params.productLineId }, select: { platforms: true } }),
+    prisma.feature.findMany({
+      where: { productLineId: params.productLineId },
+      include: { contentBlocks: { orderBy: [{ type: 'asc' }, { order: 'asc' }, { createdAt: 'asc' }] } },
+    }) as Promise<ResolverFeature[]>,
+  ])
+  const platforms = productLine?.platforms || []
+  const normalizedChanges = normalizeFeatureExtractionChanges(params.changes)
+    .map((change) => withPlatformRootPath(change, platforms))
+  const resolver = buildFeatureTargetResolver(allFeatures)
+
+  return {
+    count: normalizedChanges.length,
+    items: normalizedChanges.map((change, index) => {
+      const fullPath = change.path.join('>')
+      const resolution = resolver.resolve(change)
+      const recommended = resolution.candidates[0] || null
+      const riskWarnings = [
+        ...(resolution.matchType === 'exact' ? [] : ['未精确命中目标功能，请确认候选目标']),
+        ...(change.type === FeatureStatus.deleted ? ['删除操作将标记目标节点为已删除'] : []),
+        ...(change.type === FeatureStatus.modified && !recommended ? ['修改操作未找到候选目标，确认写入前必须选择目标功能'] : []),
+      ]
+      return {
+        changeIndex: index,
+        targetPath: fullPath,
+        targetExists: resolution.matchType === 'exact',
+        action: change.type,
+        nodeType: change.nodeType || (change.path.length === 1 ? 'module' : 'feature'),
+        name: change.name,
+        content: change.description,
+        matchType: resolution.matchType,
+        recommendedFeatureId: recommended?.featureId ?? null,
+        requiresTargetSelection: change.type !== FeatureStatus.added && resolution.matchType !== 'exact',
+        riskWarnings,
+        candidates: resolution.candidates,
+        contentBlockOperations: change.contentUpdates.map((update) => ({
+          blockType: update.blockType,
+          operation: update.operation,
+          title: update.title,
+          newContent: compactPreviewText(update.content),
+          targetHint: update.targetHint,
+          evidence: update.evidence,
+          reason: update.reason,
+          currentBlocks: recommended?.contentBlocks
+            .filter((block) => block.type === update.blockType)
+            .slice(0, 3)
+            .map((block) => ({
+              id: block.id,
+              title: block.title,
+              content: block.snippet,
+            })) || [],
+        })),
+      }
+    }),
+  }
+}
+
+function buildFeatureTargetResolver(features: ResolverFeature[]) {
+  const activeFeatures = features.map((feature) => ({
+    ...feature,
+    contentBlocks: feature.contentBlocks.filter((block) => !isDeletedContentBlock(block)),
+  }))
+  const featureMap = new Map<string, ResolverFeature>()
+  for (const feature of activeFeatures) featureMap.set(feature.id, feature)
+
+  const getNodePath = (id: string): string => {
+    const feature = featureMap.get(id)
+    if (!feature) return ''
+    return feature.parentId ? `${getNodePath(feature.parentId)}>${feature.name}` : feature.name
+  }
+  const pathToFeature = new Map<string, ResolverFeature>()
+  for (const feature of activeFeatures) pathToFeature.set(getNodePath(feature.id), feature)
+
+  const toCandidate = (feature: ResolverFeature, score: number, matchedFields: string[], matchReason: string) => ({
+    featureId: feature.id,
+    path: getNodePath(feature.id).split('>').filter(Boolean),
+    name: feature.name,
+    score,
+    matchedFields,
+    matchReason,
+    contentBlocks: feature.contentBlocks.slice(0, 5).map((block) => ({
+      id: block.id,
+      type: block.type,
+      title: block.title,
+      snippet: compactPreviewText(block.content),
+    })),
+  })
+
+  const scoreText = (text: string | null | undefined, keywords: string[], weight: number) => {
+    const normalized = normalizeSearchText(text || '')
+    if (!normalized) return 0
+    return keywords.reduce((sum, keyword) => {
+      const token = normalizeSearchText(keyword)
+      return token && normalized.includes(token) ? sum + weight + Math.min(token.length, 8) : sum
+    }, 0)
+  }
+
+  const resolve = (change: NormalizedFeatureExtractionChange) => {
+    const fullPath = change.path.join('>')
+    const exact = pathToFeature.get(fullPath)
+    if (exact) {
+      return { matchType: 'exact' as const, candidates: [toCandidate(exact, 1000, ['path'], '完整菜单路径精确命中')] }
+    }
+
+    const query = [
+      fullPath,
+      change.name,
+      change.description,
+      ...change.contentUpdates.flatMap((update) => [update.title || '', update.content, update.targetHint || '', update.evidence || '', update.reason || '']),
+    ].join(' ')
+    const keywords = splitFeatureKeywords(query)
+    const candidates = activeFeatures
+      .map((feature) => {
+        const path = getNodePath(feature.id)
+        const blockScore = feature.contentBlocks.reduce((sum, block) => (
+          sum + scoreText(block.title, keywords, 5) + scoreText(block.content, keywords, 2)
+        ), 0)
+        const nameScore = scoreText(feature.name, keywords, 20)
+        const pathScore = scoreText(path, keywords, 12)
+        const descScore = scoreText(feature.description, keywords, 8)
+        const score = nameScore + pathScore + descScore + blockScore
+        const matchedFields = [
+          nameScore > 0 ? 'name' : null,
+          pathScore > 0 ? 'path' : null,
+          descScore > 0 ? 'description' : null,
+          blockScore > 0 ? 'contentBlocks' : null,
+        ].filter(Boolean) as string[]
+        return score > 0 ? toCandidate(feature, score, matchedFields, matchedFields.join('、') || '关键词命中') : null
+      })
+      .filter((item): item is ReturnType<typeof toCandidate> => Boolean(item))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 5)
+    return {
+      matchType: candidates.length > 0 ? 'expanded' as const : 'none' as const,
+      candidates,
+    }
+  }
+
+  return { resolve, getNodePath, pathToFeature, featureMap }
+}
+
+export async function finalizeFeatureExtractionAndPersistKnowledge(params: {
+  docId: string
+  productLineId: string
+  sourceContent: string
+  knowledgeSourceContent?: string
+  changes: FeatureExtractionFinalizeChange[]
+  targetSelections?: FeatureTargetSelection[]
+  sourceTaskId?: string
+  commitSource?: string
+}) {
+  const knowledgeContent = (params.knowledgeSourceContent && params.knowledgeSourceContent.trim())
+    ? params.knowledgeSourceContent
+    : params.sourceContent
+
+  const normalizedChanges = normalizeFeatureExtractionChanges(params.changes)
+
+  await applyFeatureChanges(
+    params.docId,
+    params.productLineId,
+    knowledgeContent,
+    normalizedChanges,
+    params.targetSelections || [],
+    params.sourceTaskId,
+    params.commitSource || 'document_step4',
+  )
+}
+
 async function applyFeatureChanges(
   docId: string,
   productLineId: string,
   knowledgeContent: string,
-  changes: Array<{
-    path: string[]
-    nodeType?: 'module' | 'feature'
-    type: FeatureStatus
-    name: string
-    description: string
-  }>,
+  changes: NormalizedFeatureExtractionChange[],
+  targetSelections: FeatureTargetSelection[],
+  sourceTaskId?: string,
+  commitSource = 'document_step4',
 ) {
   const doc = await prisma.document.findUnique({ where: { id: docId }, select: { fileName: true } })
   const docName = doc?.fileName ?? docId
 
-  const allFeatures = await prisma.feature.findMany({
-    where:  { productLineId },
-    select: { id: true, parentId: true, name: true },
-  })
-  const pathToId = new Map<string, string>()
-  const getNodePath = (id: string): string => {
-    const f = allFeatures.find((x) => x.id === id)
-    if (!f) return ''
-    return f.parentId ? `${getNodePath(f.parentId)}>${f.name}` : f.name
+  const [productLine, allFeatures] = await Promise.all([
+    prisma.productLine.findUnique({ where: { id: productLineId }, select: { platforms: true } }),
+    prisma.feature.findMany({
+      where:  { productLineId },
+      include: { contentBlocks: { orderBy: [{ type: 'asc' }, { order: 'asc' }, { createdAt: 'asc' }] } },
+    }) as Promise<ResolverFeature[]>,
+  ])
+  const platforms = productLine?.platforms || []
+  const writeChanges = changes.map((change) => withPlatformRootPath(change, platforms))
+  const resolver = buildFeatureTargetResolver(allFeatures)
+  const selectionByIndex = new Map(targetSelections.map((selection) => [selection.changeIndex, selection]))
+
+  const nextOrder = async (tx: any, parentId: string | null) => {
+    const lastSibling = await tx.feature.findFirst({
+      where: { productLineId, parentId, status: { not: FeatureStatus.deleted } },
+      orderBy: { order: 'desc' },
+      select: { order: true },
+    })
+    return (lastSibling?.order ?? -1) + 1
   }
-  for (const f of allFeatures) pathToId.set(getNodePath(f.id), f.id)
+
+  const findFeatureById = async (tx: any, id: string) => tx.feature.findFirst({
+    where: { id, productLineId, status: { not: FeatureStatus.deleted } },
+    include: { contentBlocks: { orderBy: [{ type: 'asc' }, { order: 'asc' }, { createdAt: 'asc' }] } },
+  })
+
+  const createHistory = (tx: any, featureId: string, type: FeatureStatus, description: string) => tx.featureHistory.create({
+    data: { featureId, docId, docName, type, description },
+  })
+
+  const ensureFeaturePath = async (tx: any, change: NormalizedFeatureExtractionChange) => {
+    let parentId: string | null = null
+    let fullPath = ''
+    let currentFeature: any = null
+
+    for (let i = 0; i < change.path.length; i += 1) {
+      const segment = change.path[i] || change.name
+      fullPath = fullPath ? `${fullPath}>${segment}` : segment
+      const existing: any = await tx.feature.findFirst({
+        where: { productLineId, parentId, name: segment, status: { not: FeatureStatus.deleted } },
+      })
+      if (existing) {
+        currentFeature = existing
+        parentId = existing.id
+        continue
+      }
+
+      const isLeaf = i === change.path.length - 1
+      const created: any = await tx.feature.create({
+        data: {
+          productLineId,
+          parentId,
+          name: segment,
+          description: isLeaf ? change.description : undefined,
+          type: isLeaf
+            ? (change.nodeType === 'module' || change.path.length === 1 ? FeatureType.module : FeatureType.feature)
+            : FeatureType.module,
+          status: FeatureStatus.added,
+          order: await nextOrder(tx, parentId),
+        },
+      })
+      await createHistory(tx, created.id, FeatureStatus.added, isLeaf ? change.description : `模块"${segment}"（自动创建）`)
+      currentFeature = created
+      parentId = created.id
+    }
+
+    return currentFeature
+  }
+
+  const resolveTargetFeature = async (
+    tx: any,
+    change: NormalizedFeatureExtractionChange,
+    changeIndex: number,
+  ) => {
+    const selection = selectionByIndex.get(changeIndex)
+    if (selection?.featureId) return findFeatureById(tx, selection.featureId)
+    if (selection?.createNew) return null
+
+    const resolution = resolver.resolve(change)
+    const exact = resolution.matchType === 'exact' ? resolution.candidates[0] : null
+    return exact?.featureId ? findFeatureById(tx, exact.featureId) : null
+  }
+
+  const appendContentBlock = async (
+    tx: any,
+    featureId: string,
+    update: NormalizedFeatureExtractionChange['contentUpdates'][number],
+    changeIndex: number,
+  ) => {
+    const latest = await tx.featureContentBlock.findFirst({
+      where: { featureId, type: update.blockType },
+      orderBy: { order: 'desc' },
+      select: { order: true },
+    })
+    await tx.featureContentBlock.create({
+      data: {
+        featureId,
+        type: update.blockType,
+        title: update.title || blockTypeLabel(update.blockType),
+        content: update.content,
+        sourceDocId: docId,
+        order: (latest?.order ?? -1) + 1,
+        metadata: {
+          source: commitSource,
+          sourceTaskId,
+          changeIndex,
+          operation: update.operation,
+          targetHint: update.targetHint,
+          evidence: update.evidence,
+          reason: update.reason,
+        },
+      },
+    })
+  }
+
+  const findTargetBlock = (
+    feature: any,
+    update: NormalizedFeatureExtractionChange['contentUpdates'][number],
+  ) => {
+    const blocks = (feature.contentBlocks || []).filter((block: any) => block.type === update.blockType && !isDeletedContentBlock(block))
+    if (update.targetHint) {
+      const hint = normalizeSearchText(update.targetHint)
+      const matched = blocks.find((block: any) => normalizeSearchText(`${block.title || ''} ${block.content}`).includes(hint))
+      if (matched) return matched
+    }
+    if (update.title) {
+      const title = normalizeSearchText(update.title)
+      const matched = blocks.find((block: any) => normalizeSearchText(block.title || '').includes(title))
+      if (matched) return matched
+    }
+    return blocks[blocks.length - 1] || null
+  }
+
+  const applyContentBlockUpdates = async (
+    tx: any,
+    feature: any,
+    change: NormalizedFeatureExtractionChange,
+    changeIndex: number,
+  ) => {
+    for (const update of change.contentUpdates) {
+      if (update.operation === 'append') {
+        await appendContentBlock(tx, feature.id, update, changeIndex)
+        continue
+      }
+
+      const targetBlock = findTargetBlock(feature, update)
+      if (!targetBlock && update.operation === 'replace') {
+        await appendContentBlock(tx, feature.id, { ...update, operation: 'append' }, changeIndex)
+        continue
+      }
+      if (!targetBlock) continue
+
+      if (update.operation === 'replace') {
+        await tx.featureContentBlock.update({
+          where: { id: targetBlock.id },
+          data: {
+            title: update.title || targetBlock.title,
+            content: update.content,
+            sourceDocId: docId,
+            metadata: {
+              ...(targetBlock.metadata || {}),
+              source: commitSource,
+              sourceTaskId,
+              changeIndex,
+              operation: update.operation,
+              targetHint: update.targetHint,
+              evidence: update.evidence,
+              reason: update.reason,
+            },
+          },
+        })
+      } else if (update.operation === 'delete') {
+        await tx.featureContentBlock.update({
+          where: { id: targetBlock.id },
+          data: {
+            sourceDocId: docId,
+            metadata: {
+              ...(targetBlock.metadata || {}),
+              source: commitSource,
+              sourceTaskId,
+              changeIndex,
+              operation: update.operation,
+              targetHint: update.targetHint,
+              evidence: update.evidence,
+              reason: update.reason,
+              deleted: true,
+              deletedAt: new Date().toISOString(),
+            },
+          },
+        })
+      }
+    }
+  }
+
+  const markFeatureDeleted = async (tx: any, featureId: string) => {
+    await tx.feature.update({ where: { id: featureId }, data: { status: FeatureStatus.deleted } })
+    const children = await tx.feature.findMany({ where: { parentId: featureId, status: { not: FeatureStatus.deleted } }, select: { id: true } })
+    for (const child of children) await markFeatureDeleted(tx, child.id)
+  }
 
   await prisma.$transaction(async (tx) => {
-    for (const change of changes) {
-      const fullPath  = change.path.join('>')
-      const existingId = pathToId.get(fullPath)
+    if (sourceTaskId) {
+      const existingCommit = await tx.featureContentBlock.findFirst({
+        where: {
+          sourceDocId: docId,
+          metadata: {
+            path: ['sourceTaskId'],
+            equals: sourceTaskId,
+          },
+        },
+        select: { id: true },
+      })
+      if (existingCommit) {
+        throw new Error('该 4b 任务已写入过功能库，请勿重复确认')
+      }
+    }
 
-      if (change.type === FeatureStatus.added || !existingId) {
-        let parentId: string | null = null
-        if (change.path.length > 1) {
-          const parentPath = change.path.slice(0, -1).join('>')
-          parentId = pathToId.get(parentPath) ?? null
-          if (!parentId && change.path.length === 2) {
-            const parentName = change.path[0]
-            const newParent = await tx.feature.create({
-              data: {
-                productLineId,
-                name:   parentName,
-                type:   FeatureType.module,
-                status: FeatureStatus.added,
-                order:  999,
-              },
-            })
-            parentId = newParent.id
-            pathToId.set(parentName, parentId)
-            await tx.featureHistory.create({
-              data: {
-                featureId:   newParent.id,
-                docId,
-                docName,
-                type:        FeatureStatus.added,
-                description: `模块"${parentName}"（自动创建）`,
-              },
-            })
-          }
+    for (let changeIndex = 0; changeIndex < writeChanges.length; changeIndex += 1) {
+      const change = writeChanges[changeIndex]
+      const targetFeature = await resolveTargetFeature(tx, change, changeIndex)
+
+      if (change.type === FeatureStatus.added) {
+        const feature = targetFeature || await ensureFeaturePath(tx, change)
+        if (feature) {
+          await applyContentBlockUpdates(tx, feature, change, changeIndex)
+          await createHistory(tx, feature.id, FeatureStatus.added, change.description)
         }
-        const inferredType =
-          change.nodeType === 'module' || change.path.length === 1
-            ? FeatureType.module
-            : FeatureType.feature
-        const newFeature = await tx.feature.create({
-          data: {
-            productLineId,
-            parentId,
-            name:        change.name,
-            description: change.description,
-            type:        inferredType,
-            status:      FeatureStatus.added,
-            order:       999,
-          },
-        })
-        pathToId.set(fullPath, newFeature.id)
-        await tx.featureHistory.create({
-          data: {
-            featureId:   newFeature.id,
-            docId,
-            docName,
-            type:        FeatureStatus.added,
-            description: change.description,
-          },
-        })
-      } else if (change.type === FeatureStatus.modified && existingId) {
+      } else if (change.type === FeatureStatus.modified) {
+        if (!targetFeature) {
+          throw new Error(`修改项未确认目标功能：${change.path.join(' > ') || change.name}`)
+        }
         await tx.feature.update({
-          where: { id: existingId },
-          data:  { name: change.name, description: change.description, status: FeatureStatus.modified },
+          where: { id: targetFeature.id },
+          data: { status: FeatureStatus.modified },
         })
-        await tx.featureHistory.create({
-          data: {
-            featureId:   existingId,
-            docId,
-            docName,
-            type:        FeatureStatus.modified,
-            description: change.description,
-          },
-        })
-      } else if (change.type === FeatureStatus.deleted && existingId) {
-        await tx.feature.update({
-          where: { id: existingId },
-          data:  { status: FeatureStatus.deleted },
-        })
-        const feature = allFeatures.find((f) => f.id === existingId)
-        await tx.featureHistory.create({
-          data: {
-            featureId:   feature?.parentId ?? existingId,
-            docId,
-            docName,
-            type:        FeatureStatus.deleted,
-            description: `功能节点"${change.name}"已删除`,
-          },
-        })
+        await applyContentBlockUpdates(tx, targetFeature, change, changeIndex)
+        await createHistory(tx, targetFeature.id, FeatureStatus.modified, change.description)
+      } else if (change.type === FeatureStatus.deleted) {
+        if (!targetFeature) {
+          throw new Error(`删除项未确认目标功能：${change.path.join(' > ') || change.name}`)
+        }
+        await markFeatureDeleted(tx, targetFeature.id)
+        await createHistory(tx, targetFeature.id, FeatureStatus.deleted, `功能节点"${targetFeature.name}"已删除：${change.description}`)
       }
     }
 
@@ -940,7 +1495,7 @@ async function applyFeatureChanges(
     productLineId,
     docId,
     content: knowledgeContent,
-    changes: changes.map((c) => ({
+    changes: writeChanges.map((c) => ({
       path: c.path,
       type: c.type,
       name: c.name,

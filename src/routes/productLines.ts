@@ -15,6 +15,10 @@ import type { LlmSessionOptions } from '../services/llmSessionAdapter.service'
 import { marked } from 'marked'
 import { logger } from '../utils/logger'
 import { ProductLineMemberRole, UserRole } from '@prisma/client'
+import {
+  getProductLineOverview,
+  syncProductLineOverviewFromPublicFeatures,
+} from '../services/productLineOverview.service'
 
 const router = Router()
 router.use(authenticate as any)
@@ -28,10 +32,12 @@ const ProductLineTypeSchema = z.enum([
 const ProductLinePlatformSchema = z.enum([
   'yunlian_front',
   'yunzu_front',
+  'yunzu_app',
   'middle_platform',
   'yunlian_back',
   'yunzu_back',
   'lianxin',
+  'lianxin_app',
 ])
 
 const ProductLineSchema = z.object({
@@ -202,6 +208,34 @@ router.get('/', async (req: Request, res: Response) => {
     }),
   })
 })
+
+/**
+ * GET /api/product-lines/:id/overview
+ * 产品线总览（第 1～3 章等公共内容）
+ */
+router.get(
+  '/:id/overview',
+  requireProductLineAccess('id') as any,
+  async (req: Request, res: Response) => {
+    const data = await getProductLineOverview(req.params.id)
+    res.json({ success: true, data })
+  },
+)
+
+/**
+ * POST /api/product-lines/:id/overview/sync-from-public
+ * 从功能库「云租公共」模块同步总览内容
+ */
+router.post(
+  '/:id/overview/sync-from-public',
+  requireProductLineAccess('id') as any,
+  async (req: Request, res: Response) => {
+    await assertProductLineEditable(req, req.params.id)
+    const result = await syncProductLineOverviewFromPublicFeatures(req.params.id)
+    const data = await getProductLineOverview(req.params.id)
+    res.json({ success: true, data, message: result.message })
+  },
+)
 
 /**
  * GET /api/product-lines/:id

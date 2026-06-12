@@ -21,6 +21,7 @@ import ViewDocumentModal from '../../components/Modal/ViewDocumentModal';
 import EditDocumentModal from '../../components/Modal/EditDocumentModal';
 import DeleteDocumentModal from '../../components/Modal/DeleteDocumentModal';
 import UploadDocumentModal from '../../components/Modal/UploadDocumentModal';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 interface ProductLine {
   id: string;
@@ -58,7 +59,67 @@ interface DocumentItem {
   compareSummary?: CompareSummary | null;
 }
 
-type WorkbenchStepKey = 'parse' | 'compare' | 'extract' | 'graph';
+interface CommitPreviewItem {
+  changeIndex: number;
+  targetPath: string;
+  targetExists: boolean;
+  action: string;
+  nodeType: string;
+  name: string;
+  content: string;
+  matchType?: 'exact' | 'expanded' | 'fallback' | 'none';
+  recommendedFeatureId?: string | null;
+  requiresTargetSelection?: boolean;
+  riskWarnings?: string[];
+  candidates?: Array<{
+    featureId: string;
+    path: string[];
+    name: string;
+    score: number;
+    matchedFields: string[];
+    matchReason: string;
+    contentBlocks?: Array<{
+      id: string;
+      type: string;
+      title?: string | null;
+      snippet: string;
+    }>;
+  }>;
+  contentBlockOperations?: Array<{
+    blockType: string;
+    operation: string;
+    title?: string | null;
+    newContent: string;
+    targetHint?: string | null;
+    evidence?: string | null;
+    reason?: string | null;
+    currentBlocks?: Array<{
+      id: string;
+      title?: string | null;
+      content: string;
+    }>;
+  }>;
+}
+
+interface WorkbenchInputPayload {
+  id: string;
+  label: string;
+  source?: string;
+  content: string;
+}
+
+interface PendingWorkbenchCommit {
+  docId: string;
+  taskId: string;
+  provider: 'cursor' | 'kimi';
+  inputs: WorkbenchInputPayload[];
+  preview: {
+    count: number;
+    items: CommitPreviewItem[];
+  };
+}
+
+type WorkbenchStepKey = 'parse' | 'compare' | 'extractCandidates' | 'extractMerge' | 'graph';
 
 const WORKBENCH_STEPS: Array<{
   key: WorkbenchStepKey;
@@ -68,7 +129,8 @@ const WORKBENCH_STEPS: Array<{
 }> = [
   { key: 'parse', title: '文档解析', desc: '识别文档类型、摘要、涉及功能范围', taskType: 'parse' },
   { key: 'compare', title: '文档比对', desc: '与当前基线或知识片段比对，识别冲突和差异', taskType: 'compare' },
-  { key: 'extract', title: '功能提取', desc: '从差异或合并内容中提取功能库变更', taskType: 'extract' },
+  { key: 'extractCandidates', title: '4a 候选提取', desc: '从差异或合并内容中抽取候选功能事实', taskType: 'extract' },
+  { key: 'extractMerge', title: '4b 全局归并', desc: '将候选事实归并为最终功能库变更', taskType: 'extract' },
   { key: 'graph', title: '图谱提取', desc: '抽取实体关系并写入知识图谱', taskType: 'graph' },
 ];
 
@@ -98,16 +160,24 @@ const Iterations: React.FC = () => {
   const [isKimiCompareRunning, setIsKimiCompareRunning] = useState(false);
   const [isCursorExtractRunning, setIsCursorExtractRunning] = useState(false);
   const [isKimiExtractRunning, setIsKimiExtractRunning] = useState(false);
+  const [isCursorExtractMergeRunning, setIsCursorExtractMergeRunning] = useState(false);
+  const [isKimiExtractMergeRunning, setIsKimiExtractMergeRunning] = useState(false);
+  const [isCommittingExtract, setIsCommittingExtract] = useState(false);
+  const [pendingWorkbenchCommit, setPendingWorkbenchCommit] = useState<PendingWorkbenchCommit | null>(null);
+  const [commitTargetSelections, setCommitTargetSelections] = useState<Record<number, string>>({});
   const [cursorParseResult, setCursorParseResult] = useState('');
   const [kimiParseResult, setKimiParseResult] = useState('');
   const [cursorCompareResult, setCursorCompareResult] = useState('');
   const [kimiCompareResult, setKimiCompareResult] = useState('');
   const [cursorExtractResult, setCursorExtractResult] = useState('');
   const [kimiExtractResult, setKimiExtractResult] = useState('');
+  const [cursorExtractMergeResult, setCursorExtractMergeResult] = useState('');
+  const [kimiExtractMergeResult, setKimiExtractMergeResult] = useState('');
   const [selectedWorkbenchInputs, setSelectedWorkbenchInputs] = useState<Record<WorkbenchStepKey, string[]>>({
     parse: ['preprocessed-markdown'],
     compare: ['parse-latest'],
-    extract: ['compare-latest'],
+    extractCandidates: ['parse-latest'],
+    extractMerge: ['extract-candidates-latest'],
     graph: ['extract-latest'],
   });
 
@@ -222,11 +292,7 @@ const Iterations: React.FC = () => {
       setIsDeleteModalOpen(false);
       setSelectedDoc(null);
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '删除失败');
-      } else {
-        toast.error('删除失败');
-      }
+      toast.error(getErrorMessage(err, '删除失败'));
     } finally {
       setIsDeletingDoc(false);
     }
@@ -296,11 +362,7 @@ const Iterations: React.FC = () => {
       toast.success('已开始 AI 处理');
       fetchDocuments(currentProductLineId);
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || '启动 AI 处理失败');
-      } else {
-        toast.error('启动 AI 处理失败');
-      }
+      toast.error(getErrorMessage(err, '启动 AI 处理失败'));
     }
   };
 
@@ -320,17 +382,37 @@ const Iterations: React.FC = () => {
     setKimiCompareResult('');
     setCursorExtractResult('');
     setKimiExtractResult('');
+    setCursorExtractMergeResult('');
+    setKimiExtractMergeResult('');
+    setPendingWorkbenchCommit(null);
+    setCommitTargetSelections({});
     setIsWorkbenchOpen(true);
   };
 
-  const getLatestTask = (doc: DocumentItem | null, taskType?: string) => {
+  const getTaskPhase = (task: AiTask | null | undefined) => {
+    if (!task?.result) return '';
+    try {
+      const parsed = typeof task.result === 'string' ? JSON.parse(task.result) : task.result;
+      return typeof parsed?.phase === 'string' ? parsed.phase : '';
+    } catch {
+      return '';
+    }
+  };
+
+  const getLatestTask = (doc: DocumentItem | null, taskType?: string, phase?: string) => {
     if (!doc || !taskType) return null;
-    return [...(doc.aiTasks || [])].reverse().find(task => task.type === taskType) || null;
+    return [...(doc.aiTasks || [])].reverse().find(task => {
+      if (task.type !== taskType) return false;
+      if (!phase) return true;
+      const taskPhase = getTaskPhase(task);
+      return taskPhase === phase || (phase === 'merge' && taskType === 'extract' && !taskPhase);
+    }) || null;
   };
 
   const getWorkbenchStepStatus = (doc: DocumentItem | null, step: typeof WORKBENCH_STEPS[number]) => {
     if (!doc) return 'pending';
-    const task = getLatestTask(doc, step.taskType);
+    const phase = step.key === 'extractCandidates' ? 'candidate' : step.key === 'extractMerge' ? 'merge' : undefined;
+    const task = getLatestTask(doc, step.taskType, phase);
     if (!task) return 'pending';
     if (task.status === 'success') return 'success';
     if (task.status === 'failed') return 'failed';
@@ -391,20 +473,24 @@ const Iterations: React.FC = () => {
     (doc.aiTasks || []).forEach((task, index) => {
       const resultText = stringifyResult(task.result) || task.error || '';
       let provider = '';
+      let phase = '';
       try {
         const parsed = typeof task.result === 'string' ? JSON.parse(task.result) : task.result;
         provider = typeof parsed?.provider === 'string' ? parsed.provider : '';
+        phase = typeof parsed?.phase === 'string' ? parsed.phase : '';
       } catch {
         provider = '';
+        phase = '';
       }
       const providerLabel = provider === 'cursor'
         ? 'Cursor SDK'
         : provider === 'kimi'
           ? 'Kimi'
           : '';
+      const phaseLabel = phase === 'candidate' ? '4a 候选' : phase === 'merge' ? '4b 归并' : '';
       artifacts.push({
         id: `${task.type}-${task.id}`,
-        label: providerLabel ? `${providerLabel} ${task.type} 结果` : `${task.type} 第 ${index + 1} 次执行`,
+        label: providerLabel ? `${providerLabel} ${phaseLabel || task.type} 结果` : `${task.type} 第 ${index + 1} 次执行`,
         source: `AI ${task.status}`,
         preview: resultText ? resultText.slice(0, 180) : '当前接口未返回该步骤完整结果',
         fullContent: resultText || '当前文档列表接口只返回任务状态，完整结果将在后续后端执行记录能力中补齐。',
@@ -417,9 +503,14 @@ const Iterations: React.FC = () => {
   const getDefaultArtifactIdForStep = (stepKey: WorkbenchStepKey) => {
     if (stepKey === 'parse') return 'preprocessed-markdown';
     if (stepKey === 'compare') return 'parse-latest';
-    if (stepKey === 'extract') return 'compare-latest';
+    if (stepKey === 'extractCandidates') return 'parse-latest';
+    if (stepKey === 'extractMerge') return 'extract-candidates-latest';
     return 'extract-latest';
   };
+
+  const isLockedWorkbenchInputStep = (stepKey: WorkbenchStepKey) => (
+    stepKey === 'extractCandidates' || stepKey === 'extractMerge'
+  );
 
   const buildParseInputsPayload = (selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => (
     selectedInputs
@@ -466,11 +557,7 @@ const Iterations: React.FC = () => {
       fetchDocuments(currentProductLineId);
       toast.success('Cursor SDK 文档解析完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 文档解析失败', { id: loadingToastId });
-      } else {
-        toast.error('Cursor SDK 文档解析失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Cursor SDK 文档解析失败'), { id: loadingToastId });
     } finally {
       setIsCursorParseRunning(false);
     }
@@ -499,11 +586,7 @@ const Iterations: React.FC = () => {
       fetchDocuments(currentProductLineId);
       toast.success('Kimi 文档解析完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 文档解析失败', { id: loadingToastId });
-      } else {
-        toast.error('Kimi 文档解析失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Kimi 文档解析失败'), { id: loadingToastId });
     } finally {
       setIsKimiParseRunning(false);
     }
@@ -532,11 +615,7 @@ const Iterations: React.FC = () => {
       fetchDocuments(currentProductLineId);
       toast.success('Cursor SDK 文档比对完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 文档比对失败', { id: loadingToastId });
-      } else {
-        toast.error('Cursor SDK 文档比对失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Cursor SDK 文档比对失败'), { id: loadingToastId });
     } finally {
       setIsCursorCompareRunning(false);
     }
@@ -565,17 +644,13 @@ const Iterations: React.FC = () => {
       fetchDocuments(currentProductLineId);
       toast.success('Kimi 文档比对完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 文档比对失败', { id: loadingToastId });
-      } else {
-        toast.error('Kimi 文档比对失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Kimi 文档比对失败'), { id: loadingToastId });
     } finally {
       setIsKimiCompareRunning(false);
     }
   };
 
-  const handleRunExtractWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+  const handleRunExtractCandidatesWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
     const usableInputs = buildParseInputsPayload(selectedInputs);
     if (usableInputs.length === 0) {
       toast.error('请先选择至少一个有内容的输入产物');
@@ -584,11 +659,11 @@ const Iterations: React.FC = () => {
 
     setIsCursorExtractRunning(true);
     setCursorExtractResult('');
-    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行功能提取...');
+    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行 4a 候选提取...');
     try {
       const token = localStorage.getItem('token');
       const res = await axios.post(
-        `/api/documents/${doc.id}/workbench/extract-with-cursor`,
+        `/api/documents/${doc.id}/workbench/extract-candidates-with-cursor`,
         { inputs: usableInputs },
         { headers: { Authorization: `Bearer ${token}` } },
       );
@@ -596,19 +671,15 @@ const Iterations: React.FC = () => {
       setCursorExtractResult(result || 'Cursor SDK 未返回文本结果');
       appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
       fetchDocuments(currentProductLineId);
-      toast.success('Cursor SDK 功能提取完成', { id: loadingToastId });
+      toast.success('Cursor SDK 4a 候选提取完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Cursor SDK 功能提取失败', { id: loadingToastId });
-      } else {
-        toast.error('Cursor SDK 功能提取失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Cursor SDK 4a 候选提取失败'), { id: loadingToastId });
     } finally {
       setIsCursorExtractRunning(false);
     }
   };
 
-  const handleRunExtractWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+  const handleRunExtractCandidatesWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
     const usableInputs = buildParseInputsPayload(selectedInputs);
     if (usableInputs.length === 0) {
       toast.error('请先选择至少一个有内容的输入产物');
@@ -617,11 +688,11 @@ const Iterations: React.FC = () => {
 
     setIsKimiExtractRunning(true);
     setKimiExtractResult('');
-    const loadingToastId = toast.loading('正在通过原有 Kimi 路径执行功能提取...');
+    const loadingToastId = toast.loading('正在通过 Kimi 执行 4a 候选提取...');
     try {
       const token = localStorage.getItem('token');
       const res = await axios.post(
-        `/api/documents/${doc.id}/workbench/extract-with-kimi`,
+        `/api/documents/${doc.id}/workbench/extract-candidates-with-kimi`,
         { inputs: usableInputs },
         { headers: { Authorization: `Bearer ${token}` } },
       );
@@ -629,15 +700,144 @@ const Iterations: React.FC = () => {
       setKimiExtractResult(result || 'Kimi 未返回文本结果');
       appendWorkbenchTaskToSelectedDoc(res.data?.data?.task);
       fetchDocuments(currentProductLineId);
-      toast.success('Kimi 功能提取完成', { id: loadingToastId });
+      toast.success('Kimi 4a 候选提取完成', { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || 'Kimi 功能提取失败', { id: loadingToastId });
-      } else {
-        toast.error('Kimi 功能提取失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, 'Kimi 4a 候选提取失败'), { id: loadingToastId });
     } finally {
       setIsKimiExtractRunning(false);
+    }
+  };
+
+  const handleRunExtractMergeWithCursor = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择 4a 候选提取结果');
+      return;
+    }
+
+    setIsCursorExtractMergeRunning(true);
+    setCursorExtractMergeResult('');
+    const loadingToastId = toast.loading('正在通过 Cursor SDK 执行 4b 全局归并...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/merge-candidates-with-cursor`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setCursorExtractMergeResult(result || 'Cursor SDK 未返回文本结果');
+      const task = res.data?.data?.task;
+      appendWorkbenchTaskToSelectedDoc(task);
+      if (task?.id && res.data?.data?.commitPreview) {
+        const preview = res.data.data.commitPreview;
+        setPendingWorkbenchCommit({
+          docId: doc.id,
+          taskId: task.id,
+          provider: 'cursor',
+          inputs: usableInputs,
+          preview,
+        });
+        setCommitTargetSelections(buildDefaultTargetSelections(preview.items || []));
+      }
+      fetchDocuments(currentProductLineId);
+      toast.success('Cursor SDK 4b 全局归并完成，请确认后写入', { id: loadingToastId });
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, 'Cursor SDK 4b 全局归并失败'), { id: loadingToastId });
+    } finally {
+      setIsCursorExtractMergeRunning(false);
+    }
+  };
+
+  const handleRunExtractMergeWithKimi = async (doc: DocumentItem, selectedInputs: ReturnType<typeof getWorkbenchArtifacts>) => {
+    const usableInputs = buildParseInputsPayload(selectedInputs);
+    if (usableInputs.length === 0) {
+      toast.error('请先选择 4a 候选提取结果');
+      return;
+    }
+
+    setIsKimiExtractMergeRunning(true);
+    setKimiExtractMergeResult('');
+    const loadingToastId = toast.loading('正在通过 Kimi 执行 4b 全局归并...');
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `/api/documents/${doc.id}/workbench/merge-candidates-with-kimi`,
+        { inputs: usableInputs },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      const result = res.data?.data?.result || '';
+      setKimiExtractMergeResult(result || 'Kimi 未返回文本结果');
+      const task = res.data?.data?.task;
+      appendWorkbenchTaskToSelectedDoc(task);
+      if (task?.id && res.data?.data?.commitPreview) {
+        const preview = res.data.data.commitPreview;
+        setPendingWorkbenchCommit({
+          docId: doc.id,
+          taskId: task.id,
+          provider: 'kimi',
+          inputs: usableInputs,
+          preview,
+        });
+        setCommitTargetSelections(buildDefaultTargetSelections(preview.items || []));
+      }
+      fetchDocuments(currentProductLineId);
+      toast.success('Kimi 4b 全局归并完成，请确认后写入', { id: loadingToastId });
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, 'Kimi 4b 全局归并失败'), { id: loadingToastId });
+    } finally {
+      setIsKimiExtractMergeRunning(false);
+    }
+  };
+
+  const handleCommitExtractResult = async () => {
+    if (!selectedDoc || !pendingWorkbenchCommit || pendingWorkbenchCommit.docId !== selectedDoc.id) {
+      toast.error('暂无可确认写入的 4b 结果');
+      return;
+    }
+
+    const missingTargetItem = pendingWorkbenchCommit.preview.items.find((item) => (
+      item.requiresTargetSelection && !commitTargetSelections[item.changeIndex]
+    ));
+    if (missingTargetItem) {
+      toast.error(`请先为「${missingTargetItem.targetPath || missingTargetItem.name}」选择写入目标`);
+      return;
+    }
+
+    const targetSelections = pendingWorkbenchCommit.preview.items
+      .map((item) => {
+        const selected = commitTargetSelections[item.changeIndex];
+        if (selected === '__create_new__') {
+          return { changeIndex: item.changeIndex, createNew: true };
+        }
+        if (selected) {
+          return { changeIndex: item.changeIndex, featureId: selected };
+        }
+        return null;
+      })
+      .filter(Boolean);
+
+    setIsCommittingExtract(true);
+    const loadingToastId = toast.loading('正在写入功能库与知识快照...');
+    try {
+      const token = localStorage.getItem('token');
+      await axios.post(
+        `/api/documents/${selectedDoc.id}/workbench/commit-extract`,
+        {
+          taskId: pendingWorkbenchCommit.taskId,
+          inputs: pendingWorkbenchCommit.inputs,
+          targetSelections,
+        },
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      setPendingWorkbenchCommit(null);
+      setCommitTargetSelections({});
+      fetchDocuments(currentProductLineId);
+      toast.success('已写入功能库与知识快照', { id: loadingToastId });
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, '写入失败'), { id: loadingToastId });
+    } finally {
+      setIsCommittingExtract(false);
     }
   };
 
@@ -645,17 +845,65 @@ const Iterations: React.FC = () => {
     const artifacts = getWorkbenchArtifacts(doc);
     const parseResult = stringifyResult(getLatestTask(doc, 'parse')?.result);
     const compareResult = stringifyResult(getLatestTask(doc, 'compare')?.result);
-    const extractResult = stringifyResult(getLatestTask(doc, 'extract')?.result);
+    const extractCandidatesResult = stringifyResult(getLatestTask(doc, 'extract', 'candidate')?.result);
+    const extractResult = stringifyResult(getLatestTask(doc, 'extract', 'merge')?.result);
     const virtualInputs = [
       { id: 'parse-latest', label: '最近一次文档解析结果', source: '步骤产物', preview: parseResult ? parseResult.slice(0, 180) : '暂无已保存的解析结果', fullContent: parseResult },
       { id: 'compare-latest', label: '最近一次文档比对结果', source: '步骤产物', preview: compareResult ? compareResult.slice(0, 180) : '暂无已保存的比对结果', fullContent: compareResult },
+      { id: 'extract-candidates-latest', label: '最近一次 4a 候选提取结果', source: '步骤产物', preview: extractCandidatesResult ? extractCandidatesResult.slice(0, 180) : '暂无已保存的候选结果', fullContent: extractCandidatesResult },
       { id: 'extract-latest', label: '最近一次功能提取结果', source: '步骤产物', preview: extractResult ? extractResult.slice(0, 180) : '暂无已保存的提取结果', fullContent: extractResult },
     ];
     if (stepKey === 'parse') return artifacts.filter(item => item.id === 'preprocessed-markdown');
     if (stepKey === 'compare') return [...artifacts, virtualInputs[0]];
-    if (stepKey === 'extract') return [...artifacts, virtualInputs[0], virtualInputs[1]];
+    if (stepKey === 'extractCandidates') return [virtualInputs[0]];
+    if (stepKey === 'extractMerge') return [virtualInputs[2]];
     return [...artifacts, ...virtualInputs];
   };
+
+  const getCommitActionText = (action: string) => {
+    if (action === 'added') return '新增';
+    if (action === 'modified') return '修改';
+    if (action === 'deleted') return '删除';
+    return action || '-';
+  };
+
+  const getCommitNodeText = (nodeType: string) => {
+    if (nodeType === 'module') return '模块';
+    if (nodeType === 'feature') return '功能';
+    return nodeType || '-';
+  };
+
+  const getMatchTypeText = (matchType?: string) => {
+    if (matchType === 'exact') return '精确命中';
+    if (matchType === 'expanded') return '扩写候选';
+    if (matchType === 'fallback') return '兜底候选';
+    if (matchType === 'none') return '未命中';
+    return '未识别';
+  };
+
+  const getBlockTypeText = (blockType: string) => {
+    if (blockType === 'rule') return '规则说明';
+    if (blockType === 'field') return '字段清单';
+    if (blockType === 'api') return '接口';
+    if (blockType === 'screenshot') return '效果图';
+    if (blockType === 'overview') return '概述';
+    return blockType || '-';
+  };
+
+  const getBlockOperationText = (operation: string) => {
+    if (operation === 'append') return '追加';
+    if (operation === 'replace') return '替换';
+    if (operation === 'delete') return '删除';
+    return operation || '-';
+  };
+
+  const buildDefaultTargetSelections = (items: CommitPreviewItem[]) => (
+    items.reduce<Record<number, string>>((acc, item) => {
+      if (item.recommendedFeatureId) acc[item.changeIndex] = item.recommendedFeatureId;
+      if (!item.recommendedFeatureId && item.action === 'added') acc[item.changeIndex] = '__create_new__';
+      return acc;
+    }, {})
+  );
 
   const handleRetryStep = async (docId: string, step: string) => {
     try {
@@ -666,11 +914,7 @@ const Iterations: React.FC = () => {
       toast.success('已触发重试');
       fetchDocuments(currentProductLineId);
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '重试失败');
-      } else {
-        toast.error('重试失败');
-      }
+      toast.error(getErrorMessage(err, '重试失败'));
     }
   };
 
@@ -988,19 +1232,25 @@ const Iterations: React.FC = () => {
                   const activeStep = WORKBENCH_STEPS.find(step => step.key === activeWorkbenchStep) || WORKBENCH_STEPS[0];
                   const status = getWorkbenchStepStatus(selectedDoc, activeStep);
                   const inputs = getAvailableInputsForStep(selectedDoc, activeStep.key);
-                  const selectedInputIds = selectedWorkbenchInputs[activeStep.key]?.length
+                  const isInputLocked = isLockedWorkbenchInputStep(activeStep.key);
+                  const selectedInputIds = isInputLocked
+                    ? [getDefaultArtifactIdForStep(activeStep.key)]
+                    : selectedWorkbenchInputs[activeStep.key]?.length
                     ? selectedWorkbenchInputs[activeStep.key]
                     : [getDefaultArtifactIdForStep(activeStep.key)];
                   const selectedInputs = inputs.filter(item => selectedInputIds.includes(item.id));
-                  const task = getLatestTask(selectedDoc, activeStep.taskType);
+                  const activePhase = activeStep.key === 'extractCandidates' ? 'candidate' : activeStep.key === 'extractMerge' ? 'merge' : undefined;
+                  const task = getLatestTask(selectedDoc, activeStep.taskType, activePhase);
                   const taskResult = stringifyResult(task?.result) || task?.error || '';
                   const directArtifact = activeStep.key === 'parse'
                     ? (cursorParseResult || kimiParseResult || taskResult)
                     : activeStep.key === 'compare'
                       ? (cursorCompareResult || kimiCompareResult || taskResult)
-                      : activeStep.key === 'extract'
+                      : activeStep.key === 'extractCandidates'
                         ? (cursorExtractResult || kimiExtractResult || taskResult)
-                        : taskResult;
+                        : activeStep.key === 'extractMerge'
+                          ? (cursorExtractMergeResult || kimiExtractMergeResult || taskResult)
+                          : taskResult;
                   const combinedPreview = selectedInputs.length > 0
                     ? selectedInputs.map((input, index) => `${index + 1}. ${input.label}（${input.source}）\n${input.preview || '暂无预览'}`).join('\n\n')
                     : '该步骤暂未找到可选择的输入产物。';
@@ -1026,7 +1276,9 @@ const Iterations: React.FC = () => {
                           <select
                             multiple
                             value={selectedInputIds}
+                            disabled={isInputLocked}
                             onChange={event => {
+                              if (isInputLocked) return;
                               const values = Array.from(event.target.selectedOptions).map(option => option.value);
                               setSelectedWorkbenchInputs(prev => ({
                                 ...prev,
@@ -1040,6 +1292,11 @@ const Iterations: React.FC = () => {
                               </option>
                             ))}
                           </select>
+                          {isInputLocked && (
+                            <p className={styles.actionHint}>
+                              该步骤的输入由系统按流程固定带出，不支持手动切换。
+                            </p>
+                          )}
                           <div className={styles.inputPreview}>
                             <strong>已组合 {selectedInputs.length} 个输入产物</strong>
                             <span>实际发送字符数：{selectedInputCharCount.toLocaleString()}</span>
@@ -1090,32 +1347,52 @@ const Iterations: React.FC = () => {
                               </button>
                             </div>
                           )}
-                          {activeStep.key === 'extract' && (
+                          {activeStep.key === 'extractCandidates' && (
                             <div className={styles.parseActionGroup}>
                               <button
                                 type="button"
                                 className={styles.primaryRunButton}
-                                onClick={() => handleRunExtractWithCursor(selectedDoc, selectedInputs)}
+                                onClick={() => handleRunExtractCandidatesWithCursor(selectedDoc, selectedInputs)}
                                 disabled={isCursorExtractRunning || isKimiExtractRunning}
                               >
-                                {isCursorExtractRunning ? 'Cursor SDK 提取中...' : '用 Cursor SDK 执行功能提取'}
+                                {isCursorExtractRunning ? 'Cursor SDK 候选提取中...' : '用 Cursor SDK 执行 4a 候选提取'}
                               </button>
                               <button
                                 type="button"
                                 className={styles.secondaryRunButton}
-                                onClick={() => handleRunExtractWithKimi(selectedDoc, selectedInputs)}
+                                onClick={() => handleRunExtractCandidatesWithKimi(selectedDoc, selectedInputs)}
                                 disabled={isCursorExtractRunning || isKimiExtractRunning}
                               >
-                                {isKimiExtractRunning ? 'Kimi 提取中...' : '用原有 Kimi 路径提取'}
+                                {isKimiExtractRunning ? 'Kimi 候选提取中...' : '用 Kimi 执行 4a 候选提取'}
                               </button>
                             </div>
                           )}
-                          {activeStep !== undefined && !['parse', 'compare', 'extract'].includes(activeStep.key) && selectedDoc.status === 'waiting_ai' && (
+                          {activeStep.key === 'extractMerge' && (
+                            <div className={styles.parseActionGroup}>
+                              <button
+                                type="button"
+                                className={styles.primaryRunButton}
+                                onClick={() => handleRunExtractMergeWithCursor(selectedDoc, selectedInputs)}
+                                disabled={isCursorExtractMergeRunning || isKimiExtractMergeRunning}
+                              >
+                                {isCursorExtractMergeRunning ? 'Cursor SDK 归并中...' : '用 Cursor SDK 执行 4b 全局归并'}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.secondaryRunButton}
+                                onClick={() => handleRunExtractMergeWithKimi(selectedDoc, selectedInputs)}
+                                disabled={isCursorExtractMergeRunning || isKimiExtractMergeRunning}
+                              >
+                                {isKimiExtractMergeRunning ? 'Kimi 归并中...' : '用 Kimi 执行 4b 全局归并'}
+                              </button>
+                            </div>
+                          )}
+                          {activeStep !== undefined && !['parse', 'compare', 'extractCandidates', 'extractMerge'].includes(activeStep.key) && selectedDoc.status === 'waiting_ai' && (
                             <button type="button" className={styles.primaryRunButton} onClick={() => handleStartAiProcessing(selectedDoc)}>
                               开始原有 AI 流水线
                             </button>
                           )}
-                          {!['parse', 'compare', 'extract'].includes(activeStep.key) && selectedDoc.status !== 'waiting_ai' && (
+                          {!['parse', 'compare', 'extractCandidates', 'extractMerge'].includes(activeStep.key) && selectedDoc.status !== 'waiting_ai' && (
                             <button type="button" className={styles.secondaryRunButton} disabled>
                               独立执行接口待接入
                             </button>
@@ -1125,8 +1402,10 @@ const Iterations: React.FC = () => {
                               ? '两条解析链路都只做工作台试验，返回结果暂不写入正式流水线。'
                               : activeStep.key === 'compare'
                                 ? '两条比对链路都会保存为版本比对步骤产物，可继续作为后续步骤输入。'
-                                : activeStep.key === 'extract'
-                                  ? '两条提取链路都会保存为功能提取步骤产物，可继续作为后续步骤输入。'
+                                : activeStep.key === 'extractCandidates'
+                                  ? '4a 只调用候选提取提示词，输出 candidates，可作为 4b 输入。'
+                                  : activeStep.key === 'extractMerge'
+                                    ? '4b 只调用全局归并提示词，消费 candidates 并输出最终 changes。'
                                   : '当前阶段不改后端逻辑；后续会把这里替换为“只执行当前步骤”的接口。'}
                           </p>
                         </div>
@@ -1168,23 +1447,167 @@ const Iterations: React.FC = () => {
                             </div>
                           </div>
                         </div>
-                      ) : activeStep.key === 'extract' ? (
+                      ) : activeStep.key === 'extractCandidates' ? (
                         <div className={styles.workbenchBlock}>
-                          <div className={styles.blockTitle}>功能提取链路对比</div>
+                          <div className={styles.blockTitle}>4a 候选提取链路对比</div>
                           <div className={styles.parseResultGrid}>
                             <div>
-                              <div className={styles.resultTitle}>原有 Kimi 路径</div>
+                              <div className={styles.resultTitle}>Kimi 路径</div>
                               <pre className={styles.resultPreview}>
-                                {kimiExtractResult || '尚未执行 Kimi 功能提取。'}
+                                {kimiExtractResult || '尚未执行 Kimi 候选提取。'}
                               </pre>
                             </div>
                             <div>
                               <div className={styles.resultTitle}>Cursor SDK 路径</div>
                               <pre className={styles.resultPreview}>
-                                {cursorExtractResult || '尚未执行 Cursor SDK 功能提取。'}
+                                {cursorExtractResult || '尚未执行 Cursor SDK 候选提取。'}
                               </pre>
                             </div>
                           </div>
+                        </div>
+                      ) : activeStep.key === 'extractMerge' ? (
+                        <div className={styles.workbenchBlock}>
+                          <div className={styles.blockTitle}>4b 全局归并链路对比</div>
+                          <div className={styles.parseResultGrid}>
+                            <div>
+                              <div className={styles.resultTitle}>Kimi 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {kimiExtractMergeResult || '尚未执行 Kimi 全局归并。'}
+                              </pre>
+                            </div>
+                            <div>
+                              <div className={styles.resultTitle}>Cursor SDK 路径</div>
+                              <pre className={styles.resultPreview}>
+                                {cursorExtractMergeResult || '尚未执行 Cursor SDK 全局归并。'}
+                              </pre>
+                            </div>
+                          </div>
+                          {pendingWorkbenchCommit && pendingWorkbenchCommit.docId === selectedDoc.id && (
+                            <div style={{ marginTop: 16, borderTop: '1px solid #e2e8f0', paddingTop: 16 }}>
+                              <div className={styles.blockTitle}>待写入内容确认</div>
+                              <p className={styles.actionHint}>
+                                以下内容尚未写入功能库与知识快照。请确认目标功能模块和写入内容无误后，再执行确认写入。
+                              </p>
+                              <div style={{ display: 'grid', gap: 12, maxHeight: 520, overflow: 'auto' }}>
+                                {pendingWorkbenchCommit.preview.items.length > 0 ? pendingWorkbenchCommit.preview.items.map((item, index) => (
+                                  <div
+                                    key={`${item.targetPath}-${index}`}
+                                    style={{ border: '1px solid #e2e8f0', borderRadius: 12, padding: 12, background: '#f8fafc' }}
+                                  >
+                                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8, color: '#475569', fontSize: 12 }}>
+                                      <span>#{index + 1}</span>
+                                      <span>{getCommitActionText(item.action)}</span>
+                                      <span>{getCommitNodeText(item.nodeType)}</span>
+                                      <span>{getMatchTypeText(item.matchType)}</span>
+                                      <span>{item.targetExists ? '更新已有节点' : item.action === 'added' ? '可创建/补齐节点' : '需确认目标'}</span>
+                                    </div>
+                                    <div style={{ fontWeight: 600, color: '#0f172a', marginBottom: 6 }}>
+                                      {item.targetPath || item.name}
+                                    </div>
+                                    {(item.riskWarnings || []).length > 0 && (
+                                      <div style={{ display: 'grid', gap: 4, marginBottom: 10 }}>
+                                        {(item.riskWarnings || []).map((warning) => (
+                                          <div key={warning} style={{ color: '#b45309', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, padding: '6px 8px', fontSize: 12 }}>
+                                            {warning}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div style={{ marginBottom: 10 }}>
+                                      <div style={{ color: '#475569', fontSize: 12, marginBottom: 6 }}>写入目标</div>
+                                      <select
+                                        value={commitTargetSelections[item.changeIndex] || ''}
+                                        onChange={(event) => setCommitTargetSelections(prev => ({
+                                          ...prev,
+                                          [item.changeIndex]: event.target.value,
+                                        }))}
+                                        style={{ width: '100%', border: '1px solid #cbd5e1', borderRadius: 8, padding: '8px 10px', background: '#fff' }}
+                                      >
+                                        <option value="">请选择目标功能</option>
+                                        {item.action === 'added' && <option value="__create_new__">按模型路径创建新节点</option>}
+                                        {(item.candidates || []).map((candidate) => (
+                                          <option key={candidate.featureId} value={candidate.featureId}>
+                                            {candidate.path.join(' > ') || candidate.name}（{candidate.score} 分）
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                    {(item.candidates || []).length > 0 && (
+                                      <div style={{ display: 'grid', gap: 8, marginBottom: 10 }}>
+                                        {(item.candidates || []).slice(0, 3).map((candidate) => (
+                                          <div key={candidate.featureId} style={{ border: '1px solid #e2e8f0', borderRadius: 10, background: '#fff', padding: 10 }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                                              <strong style={{ color: '#0f172a', fontSize: 13 }}>{candidate.path.join(' > ') || candidate.name}</strong>
+                                              <span style={{ color: '#2563eb', fontSize: 12 }}>匹配分 {candidate.score}</span>
+                                            </div>
+                                            <div style={{ color: '#64748b', fontSize: 12, marginBottom: 6 }}>
+                                              命中：{candidate.matchedFields.join('、') || '-'}；依据：{candidate.matchReason || '-'}
+                                            </div>
+                                            {(candidate.contentBlocks || []).length > 0 && (
+                                              <div style={{ color: '#334155', fontSize: 12, lineHeight: 1.5 }}>
+                                                现有内容摘要：{(candidate.contentBlocks || []).slice(0, 2).map(block => `${getBlockTypeText(block.type)} ${block.title || ''} ${block.snippet}`).join(' / ')}
+                                              </div>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div style={{ display: 'grid', gap: 8 }}>
+                                      {(item.contentBlockOperations || []).length > 0 ? (item.contentBlockOperations || []).map((operation, opIndex) => (
+                                        <div key={`${operation.blockType}-${operation.operation}-${opIndex}`} style={{ border: '1px solid #e2e8f0', borderRadius: 10, background: '#fff', padding: 10 }}>
+                                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', color: '#475569', fontSize: 12, marginBottom: 6 }}>
+                                            <span>{getBlockTypeText(operation.blockType)}</span>
+                                            <span>{getBlockOperationText(operation.operation)}</span>
+                                            {operation.title && <span>{operation.title}</span>}
+                                          </div>
+                                          {(operation.currentBlocks || []).length > 0 && (
+                                            <div style={{ color: '#64748b', fontSize: 12, marginBottom: 8, whiteSpace: 'pre-wrap' }}>
+                                              原内容摘要：{(operation.currentBlocks || []).map(block => block.content).join(' / ')}
+                                            </div>
+                                          )}
+                                          <div style={{ whiteSpace: 'pre-wrap', color: '#334155', lineHeight: 1.6, fontSize: 13 }}>
+                                            新内容摘要：{operation.newContent || item.content || '无写入内容'}
+                                          </div>
+                                          {(operation.evidence || operation.reason) && (
+                                            <div style={{ color: '#64748b', fontSize: 12, marginTop: 6 }}>
+                                              依据：{operation.evidence || operation.reason}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )) : (
+                                        <div style={{ whiteSpace: 'pre-wrap', color: '#334155', lineHeight: 1.6, fontSize: 13 }}>
+                                          {item.content || '无写入内容'}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                )) : (
+                                  <div className={styles.inputPreview}>本次 4b 未产生需要写入的功能变更。</div>
+                                )}
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12, marginTop: 16 }}>
+                                <button
+                                  type="button"
+                                  className={styles.secondaryRunButton}
+                                  onClick={() => {
+                                    setPendingWorkbenchCommit(null);
+                                    setCommitTargetSelections({});
+                                  }}
+                                  disabled={isCommittingExtract}
+                                >
+                                  暂不写入
+                                </button>
+                                <button
+                                  type="button"
+                                  className={styles.primaryRunButton}
+                                  onClick={handleCommitExtractResult}
+                                  disabled={isCommittingExtract || pendingWorkbenchCommit.preview.items.length === 0}
+                                >
+                                  {isCommittingExtract ? '写入中...' : '确认写入功能库与知识快照'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className={styles.workbenchBlock}>

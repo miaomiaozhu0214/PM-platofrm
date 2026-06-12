@@ -310,10 +310,12 @@ LlmPromptDebugLog
 |---|---|
 | `yunlian_front` | 云链前台 |
 | `yunzu_front` | 云租前台 |
+| `yunzu_app` | 云租APP |
 | `middle_platform` | 中台 |
 | `yunlian_back` | 云链后台 |
 | `yunzu_back` | 云租后台 |
 | `lianxin` | 链信 |
+| `lianxin_app` | 链信APP |
 
 #### `DocumentStatus`
 
@@ -700,10 +702,39 @@ Query：
 - `POST /documents/:id/workbench/parse-with-kimi` — 使用既有 Kimi 路径解析。
 - `POST /documents/:id/workbench/compare-with-cursor`
 - `POST /documents/:id/workbench/compare-with-kimi`
-- `POST /documents/:id/workbench/extract-with-cursor`
-- `POST /documents/:id/workbench/extract-with-kimi`
+- `POST /documents/:id/workbench/extract-candidates-with-cursor` — Step4a 候选提取，只调用候选提取提示词并输出 `candidates`。
+- `POST /documents/:id/workbench/extract-candidates-with-kimi` — Step4a 候选提取，复用 Kimi 两阶段链路中的候选提取阶段。
+- `POST /documents/:id/workbench/merge-candidates-with-cursor` — Step4b 全局归并，只调用全局归并提示词，输入 4a `candidates` 并输出 `changes` 与 `commitPreview`；此接口不直接写入功能库。
+- `POST /documents/:id/workbench/merge-candidates-with-kimi` — Step4b 全局归并，复用 Kimi 两阶段链路中的归并阶段，返回 `commitPreview` 供确认写入。
+- `POST /documents/:id/workbench/commit-extract` — Step4b 确认写入。读取已成功保存的 4b `AiTask`，按用户确认的 `targetSelections` 将新增、修改、删除写入功能树与功能内容块，并同步写入知识分片与当前知识快照。
 
-说明：工作台步骤用于调试/对比两条 LLM 路径；与主队列 Step 命名对应但不等价于自动流水线的一次完整 Job。
+`commit-extract` 请求体：
+
+```json
+{
+  "taskId": "4b-ai-task-id",
+  "inputs": [
+    {
+      "id": "artifact-id",
+      "label": "展示名称",
+      "source": "来源说明，可选",
+      "content": "参与写入知识快照的完整文本"
+    }
+  ],
+  "targetSelections": [
+    {
+      "changeIndex": 0,
+      "featureId": "用户确认的目标功能ID"
+    },
+    {
+      "changeIndex": 1,
+      "createNew": true
+    }
+  ]
+}
+```
+
+说明：工作台步骤用于调试/对比两条 LLM 路径；与主队列 Step 命名对应但不等价于自动流水线的一次完整 Job。功能提取在工作台中拆为 4a/4b 两步，4b 执行完成后仅生成待写入预览，用户确认 `commit-extract` 后才会写入正式功能库、功能内容块、知识分片与当前知识快照。旧的单次 `extract-with-cursor` / `extract-with-kimi` 不再作为前端入口使用。
 
 #### PUT `/documents/:id`
 
@@ -1184,7 +1215,7 @@ AI 步骤进度推送。
 | `404` | 资源不存在；或请求路径不在路由表中（全局 404 处理器） |
 | `409` | 资源冲突：如数据库唯一约束（`P2002` → `DB_UNIQUE_CONFLICT`）；或业务层 `ConflictError`（`code: CONFLICT`） |
 | `429` | 触发限流（见 §0.7） |
-| `500` | 服务内部错误或第三方依赖异常 |
+| `500` | 未处理异常或第三方依赖异常；响应会返回原始错误原因（`error` / `rawError`）便于定位 |
 | `502` | 部分外部依赖失败时由业务包装返回（例如 Cursor SDK 调用失败 `CURSOR_SDK_CALL_FAILED`） |
 
 ### 响应字段 `error` 与 `code`
@@ -1199,7 +1230,7 @@ AI 步骤进度推送。
 | `NOT_FOUND` | 资源不存在（404） |
 | `CONFLICT` | 业务冲突（409，`ConflictError`） |
 | `DB_UNIQUE_CONFLICT` | 唯一约束冲突（409，Prisma `P2002`） |
-| `INTERNAL_ERROR` | 未捕获异常（500） |
+| `UNHANDLED_ERROR` 或原始异常 code | 未捕获异常（500），响应会暴露原始错误原因 |
 | `CURSOR_SDK_LOAD_FAILED` / `CURSOR_SDK_CALL_FAILED` | Cursor SDK 加载或调用失败（5xx） |
 
 未使用 `AppError` 的全局 404 响应一般 **只有** `error` 字符串，**无** `code`。

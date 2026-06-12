@@ -59,6 +59,7 @@ type SearchFeature = {
     type: FeatureContentBlockType
     title: string | null
     content: string
+    metadata?: unknown | null
     order: number
   }>
   histories: Array<{
@@ -75,6 +76,15 @@ const MAX_LIMIT = 20
 const BLOCK_SNIPPET_CHARS = 800
 const HISTORY_SNIPPET_CHARS = 300
 const MAX_CONTEXT_CHARS = 30_000
+
+function isDeletedContentBlock(block: { metadata?: unknown | null }) {
+  return Boolean(
+    block.metadata
+      && typeof block.metadata === 'object'
+      && 'deleted' in block.metadata
+      && (block.metadata as { deleted?: unknown }).deleted,
+  )
+}
 
 const CONTENT_TYPE_LABELS: Record<FeatureContentBlockType, string> = {
   overview: '概述',
@@ -236,10 +246,14 @@ export async function searchFeatureLibraryContext(input: {
     },
   })
 
+  const searchableFeatures = (features as SearchFeature[]).map((feature) => ({
+    ...feature,
+    contentBlocks: feature.contentBlocks.filter((block) => !isDeletedContentBlock(block)),
+  }))
   const featureMap = new Map<string, SearchFeature>()
-  for (const feature of features as SearchFeature[]) featureMap.set(feature.id, feature)
+  for (const feature of searchableFeatures) featureMap.set(feature.id, feature)
 
-  const scored = (features as SearchFeature[])
+  const scored = searchableFeatures
     .map((feature) => {
       const blockHits = feature.contentBlocks
         .map((block) => ({
@@ -309,7 +323,7 @@ export async function searchFeatureLibraryContext(input: {
 
   const hits = scored.length > 0
     ? scored
-    : (features as SearchFeature[]).slice(0, Math.min(limit, 5)).map((feature) => ({
+    : searchableFeatures.slice(0, Math.min(limit, 5)).map((feature) => ({
         id: feature.id,
         name: feature.name,
         type: feature.type,

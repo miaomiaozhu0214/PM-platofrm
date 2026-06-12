@@ -3,6 +3,7 @@ import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 import styles from './index.module.scss';
 import Sidebar from '../../components/Sidebar';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 // Import assets
 import iconAddUser from '../../assets/users/mmvohiit-75as8n8.svg';
@@ -168,7 +169,7 @@ const Users: React.FC = () => {
       }));
     } catch (err) {
       console.error('Failed to update user status', err);
-      alert('更新状态失败');
+      alert(getErrorMessage(err, '更新状态失败'));
     }
   };
 
@@ -261,11 +262,7 @@ const Users: React.FC = () => {
       fetchData();
     } catch (err: unknown) {
       console.error('Save error:', err);
-      if (axios.isAxiosError(err)) {
-        alert(err.response?.data?.message || '保存失败');
-      } else {
-        alert('保存失败');
-      }
+      alert(getErrorMessage(err, '保存失败'));
     } finally {
       setSubmitLoading(false);
     }

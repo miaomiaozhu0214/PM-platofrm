@@ -53,8 +53,41 @@ function stripTags(text: string): string {
   return decodeHtmlEntities(text.replace(/<[^>]+>/g, '')).trim()
 }
 
+function convertHtmlTablesToMarkdown(html: string): string {
+  return html.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_match, tableBody: string) => {
+    const rows: string[][] = []
+    const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi
+    let trMatch: RegExpExecArray | null
+    while ((trMatch = trRegex.exec(tableBody)) !== null) {
+      const cells: string[] = []
+      const cellRegex = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi
+      let cellMatch: RegExpExecArray | null
+      while ((cellMatch = cellRegex.exec(trMatch[1])) !== null) {
+        cells.push(stripTags(cellMatch[1]).replace(/\s+/g, ' ').trim())
+      }
+      if (cells.length > 0) rows.push(cells)
+    }
+    if (rows.length === 0) return ''
+
+    const colCount = Math.max(...rows.map((r) => r.length))
+    const normalized = rows.map((r) => {
+      const padded = [...r]
+      while (padded.length < colCount) padded.push('')
+      return padded
+    })
+    const lines = normalized.map((r) => `| ${r.join(' | ')} |`)
+    const firstRow = normalized[0].join(' ')
+    const looksLikeHeader = /字段名|序号|格式|缺省|必填|备注/.test(firstRow)
+    if (looksLikeHeader && lines.length > 1) {
+      const sep = `| ${normalized[0].map(() => '---').join(' | ')} |`
+      return `\n${[lines[0], sep, ...lines.slice(1)].join('\n')}\n`
+    }
+    return `\n${lines.join('\n')}\n`
+  })
+}
+
 function htmlToMarkdown(html: string): string {
-  let md = html
+  let md = convertHtmlTablesToMarkdown(html)
     .replace(/\r\n/g, '\n')
     .replace(/<\s*br\s*\/?>/gi, '\n')
     .replace(/<\s*img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi, (_m, src) => `\n![](${src})\n`)
@@ -64,7 +97,6 @@ function htmlToMarkdown(html: string): string {
     .replace(/<\s*h4[^>]*>([\s\S]*?)<\s*\/\s*h4\s*>/gi, (_m, text) => `\n#### ${stripTags(text)}\n`)
     .replace(/<\s*li[^>]*>([\s\S]*?)<\s*\/\s*li\s*>/gi, (_m, text) => `\n- ${stripTags(text)}`)
     .replace(/<\s*\/\s*(p|div|section|article|tr)\s*>/gi, '\n')
-    .replace(/<\s*\/\s*(td|th)\s*>/gi, ' | ')
     .replace(/<[^>]+>/g, '')
 
   md = decodeHtmlEntities(md)
@@ -181,6 +213,11 @@ export async function preprocessDocument(documentId: string, sourceFilePath: str
           "p[style-name='Heading 1'] => h1:fresh",
           "p[style-name='Heading 2'] => h2:fresh",
           "p[style-name='Heading 3'] => h3:fresh",
+          "p[style-name='Heading 4'] => h4:fresh",
+          "p[style-name='标题 1'] => h1:fresh",
+          "p[style-name='标题 2'] => h2:fresh",
+          "p[style-name='标题 3'] => h3:fresh",
+          "p[style-name='标题 4'] => h4:fresh",
         ],
       },
     )

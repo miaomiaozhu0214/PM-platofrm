@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import axios, { AxiosError } from 'axios';
+import { useLocation, useNavigate } from 'react-router-dom';
+import axios from 'axios';
 import toast from 'react-hot-toast';
 import styles from './index.module.scss';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 import logoIcon from '../../assets/login/logo.svg';
 import userIcon from '../../assets/login/user.svg';
@@ -11,6 +12,12 @@ import arrowIcon from '../../assets/login/arrow.svg';
 
 const Login: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const sessionExpired = Boolean(
+    location.state && typeof location.state === 'object' && 'sessionExpired' in location.state
+      ? (location.state as { sessionExpired?: boolean }).sessionExpired
+      : false,
+  );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -44,12 +51,9 @@ const Login: React.FC = () => {
       }
     } catch (err) {
       console.error('Login error:', err);
-      const message = (err as AxiosError<{ error?: string, message?: string }>)?.response?.data?.error 
-        || (err as AxiosError<{ error?: string, message?: string }>)?.response?.data?.message 
-        || (err as Error).message 
-        || '登录发生错误，请稍后重试';
+      const message = getErrorMessage(err, '登录失败');
       
-      if (message === '请联系管理员开通账户') {
+      if (message.includes('请联系管理员开通账户')) {
         toast.error(message);
       } else {
         setError(message);
@@ -83,6 +87,11 @@ const Login: React.FC = () => {
         </div>
 
         <form className={styles.loginForm} onSubmit={handleLogin}>
+          {sessionExpired && (
+            <div className={styles.sessionHint} role="status">
+              登录状态已失效（会话过期或未登录），请重新登录。
+            </div>
+          )}
           {error && <div className={styles.errorMessage}>{error}</div>}
           
           <div className={styles.inputGroup}>

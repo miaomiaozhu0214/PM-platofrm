@@ -7,14 +7,32 @@ import { z } from 'zod'
 import { prisma } from '../utils/prisma'
 import { authenticate } from '../middleware/auth'
 import { NotFoundError, ValidationError, AppError } from '../utils/errors'
-import { enqueueDocumentJob, runStep4AndFinalize } from '../jobs/documentProcessor'
+import {
+  buildFeatureExtractionCommitPreview,
+  enqueueDocumentJob,
+  finalizeFeatureExtractionAndPersistKnowledge,
+  runStep4AndFinalize,
+} from '../jobs/documentProcessor'
 import { getFileType } from '../utils/documentParser'
 import { logger } from '../utils/logger'
 import { AiTaskStatus, AiTaskType, DocumentStatus, FeatureStatus } from '@prisma/client'
 import { preprocessDocument } from '../services/documentPreprocess.service'
 import { getPromptTemplateContent } from '../services/promptTemplates.service'
 import { runCursorSdkOneShotWithPrompt } from '../services/cursorSdkTest.service'
-import { compareDocuments, compareDocumentsWithCursor, extractFeatureChanges, parseDocumentContent } from '../services/kimi.service'
+import {
+  buildFeatureCandidateUserContent,
+  buildFeatureExtractionContext,
+  buildFeatureMergeUserContent,
+  compareDocuments,
+  compareDocumentsWithCursor,
+  extractFeatureCandidates,
+  extractFeatureChanges,
+  mergeFeatureCandidates,
+  parseDocumentContent,
+  toFeatureCandidates,
+  type NormalizedFeatureCandidate,
+  type RawFeatureCandidate,
+} from '../services/kimi.service'
 import { saveLlmPromptDebugLog } from '../services/llmPromptDebugLog.service'
 import type { CompareResult, ExtractResult, ParseResult } from '../types'
 import type { LlmSessionOptions } from '../services/llmSessionAdapter.service'
@@ -234,6 +252,14 @@ const WorkbenchCompareWithCursorSchema = WorkbenchParseWithCursorSchema
 const WorkbenchCompareWithKimiSchema = WorkbenchParseWithCursorSchema
 const WorkbenchExtractWithCursorSchema = WorkbenchParseWithCursorSchema
 const WorkbenchExtractWithKimiSchema = WorkbenchParseWithCursorSchema
+const WorkbenchCommitExtractSchema = WorkbenchParseWithCursorSchema.extend({
+  taskId: z.string().min(1),
+  targetSelections: z.array(z.object({
+    changeIndex: z.number().int().min(0),
+    featureId: z.string().min(1).optional(),
+    createNew: z.boolean().optional(),
+  })).optional(),
+})
 const WORKBENCH_PARSE_MAX_CHARS = 150_000
 
 const WorkbenchParseResultSchema = z.object({
@@ -247,9 +273,39 @@ const WorkbenchExtractResultSchema = z.object({
   changes: z.array(z.object({
     path: z.array(z.string()),
     nodeType: z.enum(['module', 'feature']).default('feature'),
-    type: z.enum(['added', 'modified', 'deleted', 'unchanged']),
+    type: z.enum(['added', 'modified', 'deleted', 'unchanged']).optional(),
+    changeType: z.enum(['added', 'modified', 'deleted', 'unchanged']).optional(),
     name: z.string(),
     description: z.string().optional(),
+    contentUpdates: z.array(z.object({
+      blockType: z.enum(['overview', 'screenshot', 'rule', 'field', 'api']).optional(),
+      operation: z.enum(['append', 'replace', 'delete']).optional(),
+      title: z.string().optional(),
+      content: z.string().optional(),
+      targetHint: z.string().optional(),
+      evidence: z.string().optional(),
+      reason: z.string().optional(),
+    })).optional(),
+  })).transform((changes) => changes.map((change) => ({
+    path: change.path,
+    nodeType: change.nodeType,
+    type: change.type || change.changeType || 'modified',
+    name: change.name,
+    description: change.description,
+    contentUpdates: change.contentUpdates,
+  }))),
+})
+
+const WorkbenchFeatureCandidatesResultSchema = z.object({
+  candidates: z.array(z.object({
+    path: z.array(z.string()).optional(),
+    nodeType: z.enum(['module', 'feature']).optional(),
+    changeType: z.enum(['added', 'modified', 'deleted', 'unchanged']).optional(),
+    type: z.enum(['added', 'modified', 'deleted', 'unchanged']).optional(),
+    name: z.string(),
+    sourceAnchor: z.string().optional(),
+    summary: z.string().optional(),
+    evidence: z.string().optional(),
   })),
 })
 
@@ -301,6 +357,21 @@ function parseWorkbenchExtractJson(raw: string) {
   const result = WorkbenchExtractResultSchema.safeParse(parsed)
   if (!result.success) {
     throw new ValidationError(`功能提取结果 JSON 结构不符合要求：${result.error.message}`)
+  }
+  return result.data
+}
+
+function parseWorkbenchFeatureCandidatesJson(raw: string) {
+  const jsonText = extractJsonObjectText(raw)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(jsonText)
+  } catch {
+    parsed = JSON.parse(normalizeJsonLikeText(jsonText))
+  }
+  const result = WorkbenchFeatureCandidatesResultSchema.safeParse(parsed)
+  if (!result.success) {
+    throw new ValidationError(`候选提取结果 JSON 结构不符合要求：${result.error.message}`)
   }
   return result.data
 }
@@ -400,7 +471,29 @@ function buildWorkbenchExtractTaskResult(provider: 'kimi' | 'cursor', result: Ex
   }
 }
 
+function buildWorkbenchCandidateTaskResult(provider: 'kimi' | 'cursor', candidates: NormalizedFeatureCandidate[], meta?: Record<string, unknown>) {
+  return {
+    provider,
+    phase: 'candidate',
+    candidates,
+    ...(meta || {}),
+  }
+}
+
 async function saveWorkbenchExtractTask(docId: string, result: ReturnType<typeof buildWorkbenchExtractTaskResult>) {
+  return prisma.aiTask.create({
+    data: {
+      docId,
+      type: AiTaskType.extract,
+      status: AiTaskStatus.success,
+      result: JSON.stringify(result),
+      startedAt: new Date(),
+      finishedAt: new Date(),
+    },
+  })
+}
+
+async function saveWorkbenchCandidateTask(docId: string, result: ReturnType<typeof buildWorkbenchCandidateTaskResult>) {
   return prisma.aiTask.create({
     data: {
       docId,
@@ -429,6 +522,25 @@ function buildWorkbenchCoveredFeatures(inputs: z.infer<typeof WorkbenchParseWith
     }
   }
   return Array.from(values)
+}
+
+function buildWorkbenchCandidateInput(inputs: z.infer<typeof WorkbenchParseWithCursorSchema>['inputs']): NormalizedFeatureCandidate[] {
+  const candidates: NormalizedFeatureCandidate[] = []
+  inputs.forEach((input, index) => {
+    const parsed = tryParseInputJson(input.content)
+    if (!Array.isArray(parsed?.candidates)) return
+    const rawCandidates = parsed.candidates.map((item: any) => ({
+      path: item.path,
+      nodeType: item.nodeType,
+      changeType: item.changeType || item.type,
+      name: item.name,
+      sourceAnchor: item.sourceAnchor,
+      summary: item.summary,
+      evidence: item.evidence,
+    })) as RawFeatureCandidate[]
+    candidates.push(...toFeatureCandidates(rawCandidates, index + 1, rawCandidates.length || 100))
+  })
+  return candidates
 }
 
 async function getFeatureTreeSummary(productLineId: string) {
@@ -840,7 +952,7 @@ router.post('/:id/workbench/compare-with-kimi', async (req: Request, res: Respon
   })
 })
 
-router.post('/:id/workbench/extract-with-cursor', async (req: Request, res: Response) => {
+router.post('/:id/workbench/extract-candidates-with-cursor', async (req: Request, res: Response) => {
   const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
   if (!doc) throw new NotFoundError('文档')
 
@@ -854,57 +966,63 @@ router.post('/:id/workbench/extract-with-cursor', async (req: Request, res: Resp
   const selectedContent = buildSelectedContent(body.data.inputs)
   const coveredFeatures = buildWorkbenchCoveredFeatures(body.data.inputs)
   const featureTreeSummary = await getFeatureTreeSummary(doc.productLineId)
-  const candidateSystemPrompt = await getPromptTemplateContent('feature.extract.candidate.system')
-  const mergeSystemPrompt = await getPromptTemplateContent('feature.extract.merge.system')
-  const systemPrompt = [
-    candidateSystemPrompt,
-    '',
-    mergeSystemPrompt,
-    '',
-    '【工作台单次调用补充约束】',
-    '你现在需要直接输出最终功能变更结果，不要输出候选 facts，不要输出解释。',
-    '只输出一个合法 JSON 对象，顶层字段必须为 changes。',
-  ].join('\n')
-  const userContent = [
-    `【本次变更涉及的功能范围】\n${coveredFeatures.length ? coveredFeatures.map((f, i) => `${i + 1}. ${f}`).join('\n') : '（请根据输入内容判断）'}`,
-    `\n\n【当前功能树结构】\n${featureTreeSummary || '（当前功能树为空）'}`,
-    `\n\n【页面所选输入产物组合】\n${selectedContent}`,
-  ].join('')
-  const prompt = [
-    systemPrompt,
-    '',
-    userContent,
-  ].join('\n')
+  const systemPrompt = await getPromptTemplateContent('feature.extract.candidate.system')
+  const context = buildFeatureExtractionContext(selectedContent, featureTreeSummary, coveredFeatures)
+  const candidates: NormalizedFeatureCandidate[] = []
+  const rawResults: string[] = []
 
-  void saveLlmPromptDebugLog({
-    actorUserId: req.user!.userId,
-    actorUsername: await getActorUsername(req.user!.userId),
-    source: 'iteration-workbench-cursor',
-    trigger: '功能提取-Cursor SDK 单次调用',
-    productLineId: doc.productLineId,
-    documentId: doc.id,
-    model: process.env.CURSOR_SDK_MODEL || 'cursor-sdk',
-    temperature: null,
-    systemPrompt,
-    userContent,
-  })
+  for (let i = 0; i < context.chunks.length; i++) {
+    const chunk = context.chunks[i]
+    const userContent = buildFeatureCandidateUserContent({
+      chunk,
+      chunkIndex: i + 1,
+      chunkCount: context.chunks.length,
+      coveredText: context.coveredText,
+      structureText: context.structureText,
+      featureTreeText: context.featureTreeText,
+      maxCandidatesPerChunk: context.maxCandidatesPerChunk,
+    })
+    const prompt = [
+      systemPrompt,
+      '',
+      '重要输出约束：只输出一个合法 JSON 对象，不要输出 markdown 代码块，不要输出解释性文字。',
+      'JSON 顶层字段必须为 candidates。',
+      '',
+      userContent,
+    ].join('\n')
 
-  const output = await runCursorSdkOneShotWithPrompt({ prompt })
-  const parsed = parseWorkbenchExtractJson(output.result || '')
-  const comparableResult = buildWorkbenchExtractTaskResult('cursor', parsed, {
-    runId: output.runId,
-    durationMs: output.durationMs,
+    void saveLlmPromptDebugLog({
+      actorUserId: req.user!.userId,
+      actorUsername: await getActorUsername(req.user!.userId),
+      source: 'iteration-workbench-cursor',
+      trigger: context.chunks.length > 1 ? `功能提取4a-Cursor SDK 候选提取-分块${i + 1}` : '功能提取4a-Cursor SDK 候选提取',
+      productLineId: doc.productLineId,
+      documentId: doc.id,
+      model: process.env.CURSOR_SDK_MODEL || 'cursor-sdk',
+      temperature: null,
+      systemPrompt,
+      userContent,
+    })
+
+    const output = await runCursorSdkOneShotWithPrompt({ prompt })
+    rawResults.push(output.result || '')
+    const parsed = parseWorkbenchFeatureCandidatesJson(output.result || '')
+    candidates.push(...toFeatureCandidates(parsed.candidates, i + 1, context.maxCandidatesPerChunk))
+  }
+
+  const comparableResult = buildWorkbenchCandidateTaskResult('cursor', candidates, {
+    chunkCount: context.chunks.length,
     inputCount: body.data.inputs.length,
     coveredFeatures,
   })
-  const task = await saveWorkbenchExtractTask(doc.id, comparableResult)
+  const task = await saveWorkbenchCandidateTask(doc.id, comparableResult)
 
   res.json({
     success: true,
     data: {
-      status: output.status,
+      status: 'finished',
       result: JSON.stringify(comparableResult, null, 2),
-      rawResult: output.result || '',
+      rawResult: rawResults.join('\n\n---\n\n'),
       parsed: comparableResult,
       inputCount: body.data.inputs.length,
       task: {
@@ -914,6 +1032,259 @@ router.post('/:id/workbench/extract-with-cursor', async (req: Request, res: Resp
         result: task.result,
       },
     },
+  })
+})
+
+router.post('/:id/workbench/extract-candidates-with-kimi', async (req: Request, res: Response) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
+  if (!doc) throw new NotFoundError('文档')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+    throw new AppError('无权操作此文档', 403)
+  }
+
+  const body = WorkbenchExtractWithKimiSchema.safeParse(req.body)
+  if (!body.success) throw new ValidationError(body.error.message)
+
+  const selectedContent = buildSelectedContent(body.data.inputs)
+  const coveredFeatures = buildWorkbenchCoveredFeatures(body.data.inputs)
+  const featureTreeSummary = await getFeatureTreeSummary(doc.productLineId)
+  const candidateResult = await extractFeatureCandidates(
+    selectedContent,
+    featureTreeSummary,
+    coveredFeatures,
+    await buildWorkbenchDebugSession(req, doc, 'iteration-workbench-kimi'),
+  )
+  const comparableResult = buildWorkbenchCandidateTaskResult('kimi', candidateResult.candidates, {
+    chunkCount: candidateResult.chunkCount,
+    inputCount: body.data.inputs.length,
+    coveredFeatures,
+  })
+  const task = await saveWorkbenchCandidateTask(doc.id, comparableResult)
+
+  res.json({
+    success: true,
+    data: {
+      status: 'finished',
+      result: JSON.stringify(comparableResult, null, 2),
+      parsed: comparableResult,
+      inputCount: body.data.inputs.length,
+      task: {
+        id: task.id,
+        type: task.type,
+        status: task.status,
+        result: task.result,
+      },
+    },
+  })
+})
+
+router.post('/:id/workbench/merge-candidates-with-cursor', async (req: Request, res: Response) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
+  if (!doc) throw new NotFoundError('文档')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+    throw new AppError('无权操作此文档', 403)
+  }
+
+  const body = WorkbenchExtractWithCursorSchema.safeParse(req.body)
+  if (!body.success) throw new ValidationError(body.error.message)
+
+  const candidates = buildWorkbenchCandidateInput(body.data.inputs)
+  if (candidates.length === 0) {
+    throw new ValidationError('请先选择 4a 候选提取结果作为输入')
+  }
+
+  const selectedContent = buildSelectedContent(body.data.inputs)
+  const coveredFeatures = buildWorkbenchCoveredFeatures(body.data.inputs)
+  const featureTreeSummary = await getFeatureTreeSummary(doc.productLineId)
+  const systemPrompt = await getPromptTemplateContent('feature.extract.merge.system')
+  const context = buildFeatureExtractionContext(selectedContent, featureTreeSummary, coveredFeatures)
+  const { mergeContent, mergeCandidates, compactCandidateJson } = buildFeatureMergeUserContent({
+    candidates,
+    coveredText: context.coveredText,
+    featureTreeText: context.featureTreeText,
+    structureText: context.structureText,
+    maxMergeCandidates: context.maxMergeCandidates,
+  })
+  const prompt = [
+    systemPrompt,
+    '',
+    '重要输出约束：只输出一个合法 JSON 对象，不要输出 markdown 代码块，不要输出解释性文字。',
+    'JSON 顶层字段必须为 changes。',
+    '',
+    mergeContent,
+  ].join('\n')
+
+  void saveLlmPromptDebugLog({
+    actorUserId: req.user!.userId,
+    actorUsername: await getActorUsername(req.user!.userId),
+    source: 'iteration-workbench-cursor',
+    trigger: '功能提取4b-Cursor SDK 全局归并',
+    productLineId: doc.productLineId,
+    documentId: doc.id,
+    model: process.env.CURSOR_SDK_MODEL || 'cursor-sdk',
+    temperature: null,
+    systemPrompt,
+    userContent: mergeContent,
+  })
+
+  const output = await runCursorSdkOneShotWithPrompt({ prompt })
+  const parsed = parseWorkbenchExtractJson(output.result || '')
+  const comparableResult = buildWorkbenchExtractTaskResult('cursor', parsed, {
+    phase: 'merge',
+    runId: output.runId,
+    durationMs: output.durationMs,
+    inputCount: body.data.inputs.length,
+    coveredFeatures,
+    candidateCount: candidates.length,
+    usedCandidateCount: mergeCandidates.length,
+    candidateChars: compactCandidateJson.length,
+  })
+  const task = await saveWorkbenchExtractTask(doc.id, comparableResult)
+  const commitPreview = await buildFeatureExtractionCommitPreview({
+    productLineId: doc.productLineId,
+    changes: parsed.changes,
+  })
+
+  res.json({
+    success: true,
+    data: {
+      status: output.status,
+      result: JSON.stringify(comparableResult, null, 2),
+      rawResult: output.result || '',
+      parsed: comparableResult,
+      inputCount: body.data.inputs.length,
+      committed: false,
+      commitPreview,
+      task: {
+        id: task.id,
+        type: task.type,
+        status: task.status,
+        result: task.result,
+      },
+    },
+  })
+})
+
+router.post('/:id/workbench/merge-candidates-with-kimi', async (req: Request, res: Response) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
+  if (!doc) throw new NotFoundError('文档')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+    throw new AppError('无权操作此文档', 403)
+  }
+
+  const body = WorkbenchExtractWithKimiSchema.safeParse(req.body)
+  if (!body.success) throw new ValidationError(body.error.message)
+
+  const candidates = buildWorkbenchCandidateInput(body.data.inputs)
+  if (candidates.length === 0) {
+    throw new ValidationError('请先选择 4a 候选提取结果作为输入')
+  }
+
+  const selectedContent = buildSelectedContent(body.data.inputs)
+  const coveredFeatures = buildWorkbenchCoveredFeatures(body.data.inputs)
+  const featureTreeSummary = await getFeatureTreeSummary(doc.productLineId)
+  const extractResult = await mergeFeatureCandidates(
+    candidates,
+    selectedContent,
+    featureTreeSummary,
+    coveredFeatures,
+    await buildWorkbenchDebugSession(req, doc, 'iteration-workbench-kimi'),
+  )
+  const comparableResult = buildWorkbenchExtractTaskResult('kimi', extractResult, {
+    phase: 'merge',
+    inputCount: body.data.inputs.length,
+    coveredFeatures,
+    candidateCount: candidates.length,
+  })
+  const task = await saveWorkbenchExtractTask(doc.id, comparableResult)
+  const commitPreview = await buildFeatureExtractionCommitPreview({
+    productLineId: doc.productLineId,
+    changes: extractResult.changes,
+  })
+
+  res.json({
+    success: true,
+    data: {
+      status: 'finished',
+      result: JSON.stringify(comparableResult, null, 2),
+      parsed: comparableResult,
+      inputCount: body.data.inputs.length,
+      committed: false,
+      commitPreview,
+      task: {
+        id: task.id,
+        type: task.type,
+        status: task.status,
+        result: task.result,
+      },
+    },
+  })
+})
+
+router.post('/:id/workbench/extract-with-cursor', async (req: Request, res: Response) => {
+  throw new ValidationError('工作台功能提取已拆分为 4a 候选提取与 4b 全局归并，请分别调用对应接口')
+})
+
+router.post('/:id/workbench/commit-extract', async (req: Request, res: Response) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } })
+  if (!doc) throw new NotFoundError('文档')
+
+  if (req.user!.role !== 'admin' && !req.user!.productLineIds.includes(doc.productLineId)) {
+    throw new AppError('无权操作此文档', 403)
+  }
+
+  const body = WorkbenchCommitExtractSchema.safeParse(req.body)
+  if (!body.success) throw new ValidationError(body.error.message)
+
+  const task = await prisma.aiTask.findFirst({
+    where: {
+      id: body.data.taskId,
+      docId: doc.id,
+      type: AiTaskType.extract,
+      status: AiTaskStatus.success,
+    },
+  })
+  if (!task?.result) {
+    throw new ValidationError('未找到可写入的 4b 全局归并结果')
+  }
+
+  const parsed = tryParseInputJson(task.result)
+  const result = WorkbenchExtractResultSchema.safeParse(parsed)
+  if (!result.success) {
+    throw new ValidationError('所选任务不是可写入的功能提取结果')
+  }
+
+  const selectedContent = buildSelectedContent(body.data.inputs)
+  await finalizeFeatureExtractionAndPersistKnowledge({
+    docId: doc.id,
+    productLineId: doc.productLineId,
+    sourceContent: selectedContent,
+    changes: result.data.changes,
+    targetSelections: body.data.targetSelections || [],
+    sourceTaskId: task.id,
+    commitSource: 'workbench_extract_commit',
+  })
+  const commitPreview = await buildFeatureExtractionCommitPreview({
+    productLineId: doc.productLineId,
+    changes: result.data.changes,
+  })
+
+  res.json({
+    success: true,
+    data: {
+      committed: true,
+      commitPreview,
+      task: {
+        id: task.id,
+        type: task.type,
+        status: task.status,
+        result: task.result,
+      },
+    },
+    message: '功能提取结果已写入功能库与知识快照',
   })
 })
 
@@ -942,6 +1313,10 @@ router.post('/:id/workbench/extract-with-kimi', async (req: Request, res: Respon
     coveredFeatures,
   })
   const task = await saveWorkbenchExtractTask(doc.id, comparableResult)
+  const commitPreview = await buildFeatureExtractionCommitPreview({
+    productLineId: doc.productLineId,
+    changes: extractResult.changes,
+  })
 
   res.json({
     success: true,
@@ -950,6 +1325,8 @@ router.post('/:id/workbench/extract-with-kimi', async (req: Request, res: Respon
       result: JSON.stringify(comparableResult, null, 2),
       parsed: comparableResult,
       inputCount: body.data.inputs.length,
+      committed: false,
+      commitPreview,
       task: {
         id: task.id,
         type: task.type,

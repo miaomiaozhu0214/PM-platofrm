@@ -50,12 +50,13 @@ function parseMarkdownTable(content: string): FieldRow[] | null {
     const headerCells = header
       .split('|')
       .map((c) => c.trim())
-      .filter((c) => c.length > 0);
+      .slice(1, -1);
     const idxName = headerCells.findIndex((c) => /字段名|字段名称/.test(c));
-    const idxCode = headerCells.findIndex((c) => /字段编码|编码|code/i.test(c));
+    const idxCode = headerCells.findIndex((c) => /字段编码|编码|格式|code/i.test(c));
     const idxRequired = headerCells.findIndex((c) => /是否必填|必填|required/i.test(c));
-    const idxDefault = headerCells.findIndex((c) => /默认值|default/i.test(c));
-    const idxDesc = headerCells.findIndex((c) => /说明|描述|description/i.test(c));
+    const idxDefault = headerCells.findIndex((c) => /缺省值|默认值|default/i.test(c));
+    const idxDesc = headerCells.findIndex((c) => /备注|说明|描述|description/i.test(c));
+    const idxIndex = headerCells.findIndex((c) => /^序号$/.test(c));
     if (idxName < 0 && idxCode < 0 && idxRequired < 0 && idxDefault < 0 && idxDesc < 0) continue;
 
     const rows: FieldRow[] = [];
@@ -65,22 +66,82 @@ function parseMarkdownTable(content: string): FieldRow[] | null {
       const cells = line
         .split('|')
         .map((c) => c.trim())
-        .filter((c) => c.length > 0);
+        .slice(1, -1);
       if (cells.length === 0) continue;
-      const name = cells[idxName] ?? '';
+      const indexCell = idxIndex >= 0 ? (cells[idxIndex] ?? '') : (cells[0] ?? '');
+      const name = idxName >= 0 ? (cells[idxName] ?? '') : '';
       const code = idxCode >= 0 ? (cells[idxCode] ?? '') : '';
       const required = idxRequired >= 0 ? (cells[idxRequired] ?? '') : '';
       const defaultValue = idxDefault >= 0 ? (cells[idxDefault] ?? '') : '';
       const description = idxDesc >= 0 ? (cells[idxDesc] ?? '') : '';
+      if (indexCell && !/^\d+$/.test(indexCell) && !name && !code) continue;
       if (!name && !code && !required && !defaultValue && !description) continue;
-      rows.push({ name, code, required, defaultValue, description });
+      rows.push({ name: name || indexCell, code, required, defaultValue, description });
     }
     return rows.length ? rows : null;
   }
   return null;
 }
 
+function reconstructVerticalPipeFieldTable(text: string): string | null {
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 3 || !lines.some((l) => l.includes('|'))) return null;
+  if (lines.some((l) => /^\|\s*:?-{2,}/.test(l))) return null;
+
+  const headerWords = ['序号', '字段名', '格式', '缺省值', '必填', '备注'];
+  const isHeaderFragment = (line: string) => {
+    const t = line.replace(/^\|/, '').trim();
+    return headerWords.includes(t);
+  };
+  const splitPipeCells = (line: string) => line.trim().slice(1).split('|').map((c) => c.trim());
+
+  const rows: string[][] = [];
+  let i = 0;
+  while (i < lines.length && (isHeaderFragment(lines[i]) || lines[i] === '|' || /^\|\s*[^|]*$/.test(lines[i]))) {
+    i += 1;
+  }
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line === '|') {
+      i += 1;
+      continue;
+    }
+    if (/^\d+$/.test(line)) {
+      const row: string[] = [line];
+      i += 1;
+      while (i < lines.length && lines[i].startsWith('|')) {
+        row.push(...splitPipeCells(lines[i]));
+        i += 1;
+      }
+      while (row.length < 6) row.push('');
+      rows.push(row.slice(0, 6));
+      continue;
+    }
+    if (!line.includes('|')) {
+      rows.push([line, '', '', '', '', '']);
+      i += 1;
+      if (i < lines.length && lines[i] === '|') i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (rows.length === 0) return null;
+  const header = `| ${headerWords.join(' | ')} |`;
+  const sep = `| ${headerWords.map(() => '---').join(' | ')} |`;
+  return [header, sep, ...rows.map((r) => `| ${r.join(' | ')} |`)].join('\n');
+}
+
 function parseLooseLinesToRows(content: string): FieldRow[] {
+  const reconstructed = reconstructVerticalPipeFieldTable(normalizeLine(content));
+  if (reconstructed) {
+    const tableRows = parseMarkdownTable(reconstructed);
+    if (tableRows?.length) return tableRows;
+  }
+
   const text = normalizeLine(content);
   if (!text) return [];
 
@@ -124,7 +185,12 @@ function parseLooseLinesToRows(content: string): FieldRow[] {
       continue;
     }
 
-    // Fallback: treat as "字段名称"，其余列空；把整行作为说明更友好
+    // 跳过竖排表格残留的「| xxx」行，避免把管道符写入字段名
+    if (/^\|/.test(line) || line === '|' || /^字段名|格式|缺省值|必填|备注$/.test(line)) {
+      continue;
+    }
+
+    // Fallback: treat as "字段名称"，其余列空
     rows.push({ name: line, code: '', required: '', defaultValue: '', description: '' });
   }
 
@@ -141,8 +207,9 @@ function extractGroupsFromMetadata(block: FeatureContentBlockLike): FieldListGro
   // 3) { categories: { [title]: [{...}] } }
   const groups: FieldListGroup[] = [];
 
-  if (Array.isArray(meta.groups)) {
-    for (const g of meta.groups) {
+  const groupList = Array.isArray(meta.fieldGroups) ? meta.fieldGroups : meta.groups
+  if (Array.isArray(groupList)) {
+    for (const g of groupList) {
       const title = asString(g?.title ?? '');
       const fields = Array.isArray(g?.fields) ? g.fields : [];
       const rows = fields
@@ -202,7 +269,8 @@ function buildGroups(blocks: FeatureContentBlockLike[]): FieldListGroup[] {
       continue;
     }
 
-    const tableRows = parseMarkdownTable(block.content);
+    const normalizedContent = reconstructVerticalPipeFieldTable(block.content) ?? block.content;
+    const tableRows = parseMarkdownTable(normalizedContent);
     const rows = tableRows ?? parseLooseLinesToRows(block.content);
     if (rows.length) {
       result.push({ title: block.title, rows });

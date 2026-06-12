@@ -261,6 +261,22 @@
         }
       }
       
+      .sessionHint {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 12px 14px;
+        margin-top: -4px;
+        margin-bottom: 4px;
+        border-radius: 12px;
+        border: 1px solid #fcd34d;
+        background: #fffbeb;
+        color: #92400e;
+        font-size: 14px;
+        line-height: 1.5;
+        text-align: left;
+        font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", SimHei, Arial, Helvetica, sans-serif;
+      }
+
       .errorMessage {
         color: #ef4444;
         font-size: 14px;

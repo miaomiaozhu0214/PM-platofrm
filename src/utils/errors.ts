@@ -44,6 +44,16 @@ export class ConflictError extends AppError {
   }
 }
 
+function getRawErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  try {
+    return JSON.stringify(err)
+  } catch {
+    return String(err)
+  }
+}
+
 // ─── 全局错误处理中间件 ───────────────────────────────────────────────────────
 
 export function errorHandler(
@@ -63,18 +73,24 @@ export function errorHandler(
 
   // Prisma 唯一约束冲突
   if ((err as any).code === 'P2002') {
+    const fields = Array.isArray((err as any).meta?.target)
+      ? (err as any).meta.target.join(', ')
+      : '唯一字段'
     res.status(409).json({
       success: false,
-      error: '数据已存在，请检查唯一字段',
+      error: `数据已存在，请检查字段：${fields}`,
       code: 'DB_UNIQUE_CONFLICT',
+      rawError: getRawErrorMessage(err),
     })
     return
   }
 
   logger.error('Unhandled error:', err)
+  const rawError = getRawErrorMessage(err)
   res.status(500).json({
     success: false,
-    error: '服务器内部错误',
-    code: 'INTERNAL_ERROR',
+    error: `未处理异常：${rawError}`,
+    code: (err as any).code || 'UNHANDLED_ERROR',
+    rawError,
   })
 }

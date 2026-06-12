@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import axios, { AxiosError } from 'axios'
+import axios from 'axios'
 import styles from './index.module.scss'
 import Sidebar from '../../components/Sidebar'
+import { getErrorMessage } from '../../utils/errorMessage'
 
 import iconAdd from '../../assets/productLines/mmudts5q-40h3yf8.svg'
 import iconSearch from '../../assets/productLines/mmudts5q-618nph3.svg'
@@ -16,10 +17,12 @@ type ProductLineType = 'face_to_customer' | 'internal' | 'public_service' | 'des
 type ProductLinePlatform =
   | 'yunlian_front'
   | 'yunzu_front'
+  | 'yunzu_app'
   | 'middle_platform'
   | 'yunlian_back'
   | 'yunzu_back'
   | 'lianxin'
+  | 'lianxin_app'
 
 interface ProductLine {
   id: string
@@ -50,10 +53,12 @@ const PRODUCT_LINE_TYPE_LABELS: Record<ProductLineType, string> = {
 const PLATFORM_OPTIONS: Array<{ value: ProductLinePlatform; label: string }> = [
   { value: 'yunlian_front', label: '云链前台' },
   { value: 'yunzu_front', label: '云租前台' },
+  { value: 'yunzu_app', label: '云租APP' },
   { value: 'middle_platform', label: '中台' },
   { value: 'yunlian_back', label: '云链后台' },
   { value: 'yunzu_back', label: '云租后台' },
   { value: 'lianxin', label: '链信' },
+  { value: 'lianxin_app', label: '链信APP' },
 ]
 
 const getProductLinePlatforms = (pl: ProductLine) => {
@@ -149,11 +154,11 @@ const ProductLinesPanel: React.FC<ProductLinesPanelProps> = ({ embedded = false 
       }
     } catch (err) {
       console.error('Error fetching product lines:', err)
-      const status = (err as AxiosError)?.response?.status
+      const status = axios.isAxiosError(err) ? err.response?.status : undefined
       if (status === 401) {
         navigate('/login')
       } else {
-        setError('加载数据出错')
+        setError(getErrorMessage(err, '加载产品线失败'))
       }
     } finally {
       setLoading(false)
@@ -264,17 +269,12 @@ const ProductLinesPanel: React.FC<ProductLinesPanelProps> = ({ embedded = false 
         setSubmitError(
           response.data.message ||
             response.data.error ||
-            (modalMode === 'create' ? '创建失败' : '更新失败'),
+            `${modalMode === 'create' ? '创建失败' : '更新失败'}：${JSON.stringify(response.data)}`,
         )
       }
     } catch (err) {
       console.error('Submit error:', err)
-      const errorData = (err as AxiosError<{ message?: string; error?: string }>)?.response?.data
-      const errorMessage =
-        errorData?.message ||
-        errorData?.error ||
-        (modalMode === 'create' ? '创建失败，请稍后重试' : '更新失败，请稍后重试')
-      setSubmitError(errorMessage)
+      setSubmitError(getErrorMessage(err, modalMode === 'create' ? '创建失败' : '更新失败'))
     } finally {
       setSubmitLoading(false)
     }
@@ -315,11 +315,11 @@ const ProductLinesPanel: React.FC<ProductLinesPanelProps> = ({ embedded = false 
         setProductLineToDelete(null)
         fetchProductLines()
       } else {
-        alert(response.data.message || '删除失败')
+        alert(response.data.message || response.data.error || `删除失败：${JSON.stringify(response.data)}`)
       }
     } catch (err) {
       console.error('Delete error:', err)
-      alert('删除失败，请稍后重试')
+      alert(getErrorMessage(err, '删除失败'))
     } finally {
       setSubmitLoading(false)
     }

@@ -26,3 +26,9 @@ public/uploads/
 
 # MkDocs 生成的接口文档静态站点（源文件仍为 Markdown）
 site_api_docs/
+
+# graphify 知识图谱构建缓存（本地可 graphify update 再生）
+graphify-out/
+
+# 需求文档导入流水线输出（可由脚本再生）
+Doc-spec/out/

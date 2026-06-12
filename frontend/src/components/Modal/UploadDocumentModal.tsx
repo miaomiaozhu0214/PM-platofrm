@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import styles from './UploadDocumentModal.module.scss';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 // Import icons
 import iconUploadModal from '../../assets/modal/mmwwa8aa-07arccx.svg';
@@ -111,11 +112,7 @@ const UploadDocumentModal: React.FC<UploadDocumentModalProps> = ({
         onClose();
       }
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || '上传失败，请重试');
-      } else {
-        toast.error('上传失败，请重试');
-      }
+      toast.error(getErrorMessage(err, '上传失败'));
     } finally {
       setIsSubmitting(false);
     }

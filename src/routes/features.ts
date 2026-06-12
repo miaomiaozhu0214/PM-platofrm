@@ -11,6 +11,15 @@ import type { FeatureNode } from '../types'
 const router = Router()
 router.use(authenticate as any)
 
+function isDeletedContentBlock(block: { metadata?: unknown | null }) {
+  return Boolean(
+    block.metadata
+      && typeof block.metadata === 'object'
+      && 'deleted' in block.metadata
+      && (block.metadata as { deleted?: unknown }).deleted,
+  )
+}
+
 // ─── 构建树结构 ───────────────────────────────────────────────────────────────
 
 function buildTree(
@@ -48,15 +57,17 @@ function buildTree(
       order: f.order,
       children: [],
       images: [],
-      contentBlocks: f.contentBlocks.map((block) => ({
-        id: block.id,
-        type: block.type,
-        title: block.title,
-        content: block.content,
-        metadata: block.metadata,
-        sourceDocId: block.sourceDocId,
-        order: block.order,
-      })),
+      contentBlocks: f.contentBlocks
+        .filter((block) => !isDeletedContentBlock(block))
+        .map((block) => ({
+          id: block.id,
+          type: block.type,
+          title: block.title,
+          content: block.content,
+          metadata: block.metadata,
+          sourceDocId: block.sourceDocId,
+          order: block.order,
+        })),
       histories: f.histories.map((h) => ({
         id: h.id,
         docId: h.docId,

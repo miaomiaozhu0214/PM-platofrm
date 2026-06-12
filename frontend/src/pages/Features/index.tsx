@@ -4,6 +4,7 @@ import axios from 'axios';
 import { toast } from 'react-hot-toast';
 import styles from './index.module.scss';
 import Sidebar from '../../components/Sidebar';
+import { getErrorMessage } from '../../utils/errorMessage';
 
 // Import Feature icons
 import iconSearch from '../../assets/productLines/mmudts5q-618nph3.svg';
@@ -18,6 +19,7 @@ import iconEmptyState from '../../assets/features/iconEmptyState.svg';
 import iconClose from '../../assets/productLines/icon-close.svg';
 import FieldListTable from './components/FieldListTable';
 import CurrentBaselineCard from './components/CurrentBaselineCard';
+import ProductLineOverviewPanel from './components/ProductLineOverviewPanel';
 
 interface ProductLine {
   id: string;
@@ -47,7 +49,7 @@ interface FeatureNode {
 
 type DropPosition = 'before' | 'inside' | 'after';
 type FeatureContentBlockType = 'overview' | 'screenshot' | 'rule' | 'field' | 'api';
-type ProductLinePlatform = 'yunlian_front' | 'yunzu_front' | 'middle_platform' | 'yunlian_back' | 'yunzu_back' | 'lianxin';
+type ProductLinePlatform = 'yunlian_front' | 'yunzu_front' | 'yunzu_app' | 'middle_platform' | 'yunlian_back' | 'yunzu_back' | 'lianxin' | 'lianxin_app';
 type LibraryView = 'overview' | 'historyBaseline' | ProductLinePlatform;
 
 interface ProductLineDetail extends ProductLine {
@@ -60,19 +62,23 @@ const isProductLinePlatform = (view: LibraryView): view is ProductLinePlatform =
 const PLATFORM_LABELS: Record<ProductLinePlatform, string> = {
   yunlian_front: '云链前台',
   yunzu_front: '云租前台',
+  yunzu_app: '云租APP',
   middle_platform: '中台',
   yunlian_back: '云链后台',
   yunzu_back: '云租后台',
   lianxin: '链信',
+  lianxin_app: '链信APP',
 };
 
 const PLATFORM_ALIASES: Record<ProductLinePlatform, string[]> = {
   yunlian_front: ['云链前台', '云链web前台', '云链 web 前台'],
   yunzu_front: ['云租前台', '云租web前台', '云租 web 前台'],
+  yunzu_app: ['云租APP', '云租 App', '云租app', '云租移动端'],
   middle_platform: ['中台', '中台系统', '业务中台'],
   yunlian_back: ['云链后台', '云链web后台', '云链 web 后台'],
   yunzu_back: ['云租后台', '云租web后台', '云租 web 后台'],
   lianxin: ['链信'],
+  lianxin_app: ['链信APP', '链信 App', '链信app', '链信移动端'],
 };
 
 const normalizePlatformText = (value: string) => value.toLowerCase().replace(/[\s\-_>／/\\（）()]/g, '');
@@ -213,11 +219,7 @@ const Features: React.FC = () => {
       await fetchProductLineDetail(currentProductLineId);
       return true;
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.error || '保存失败');
-      } else {
-        toast.error('保存失败');
-      }
+      toast.error(getErrorMessage(err, '保存失败'));
       return false;
     }
   };
@@ -277,13 +279,9 @@ const Features: React.FC = () => {
         return;
       }
 
-      toast.error('基线生成失败', { id: loadingToastId });
+      toast.error(`基线生成失败：${JSON.stringify(response.data)}`, { id: loadingToastId });
     } catch (err: unknown) {
-      if (axios.isAxiosError(err)) {
-        toast.error(err.response?.data?.message || err.response?.data?.error || '基线生成失败', { id: loadingToastId });
-      } else {
-        toast.error('基线生成失败', { id: loadingToastId });
-      }
+      toast.error(getErrorMessage(err, '基线生成失败'), { id: loadingToastId });
     } finally {
       setIsGeneratingBaseline(false);
     }
@@ -387,7 +385,7 @@ const Features: React.FC = () => {
       setIsDeleteModalOpen(false);
       setFeatureToDelete(null);
     } catch (err: unknown) {
-      alert((err as { response?: { data?: { message?: string } } }).response?.data?.message || '删除失败');
+      alert(getErrorMessage(err, '删除失败'));
     }
   };
 
@@ -517,7 +515,7 @@ const Features: React.FC = () => {
       setIsModalOpen(false);
       fetchFeatures();
     } catch (err: unknown) {
-      alert((err as { response?: { data?: { message?: string } } }).response?.data?.message || '保存失败');
+      alert(getErrorMessage(err, '保存失败'));
     }
   };
 
@@ -761,20 +759,10 @@ const Features: React.FC = () => {
           </div>
         </div>
         {libraryView === 'overview' ? (
-          <div className={styles.overviewPlaceholder}>
-            <div className={styles.overviewCard}>
-              <p className={styles.overviewTitle}>产品线总览</p>
-              <p className={styles.overviewDesc}>
-                当前区域将用于展示产品线级别的概述、背景、目标和业务流程。后续会接入产品线基本信息的数据结构与导入逻辑。
-              </p>
-              <div className={styles.overviewGrid}>
-                <div className={styles.overviewBlock}>概述</div>
-                <div className={styles.overviewBlock}>业务背景</div>
-                <div className={styles.overviewBlock}>建设目标</div>
-                <div className={styles.overviewBlock}>业务流程</div>
-              </div>
-            </div>
-          </div>
+          <ProductLineOverviewPanel
+            productLineId={currentProductLineId}
+            productLineName={currentProductLine?.name}
+          />
         ) : libraryView === 'historyBaseline' ? (
           <div className={styles.baselinePageWrap}>
             <CurrentBaselineCard

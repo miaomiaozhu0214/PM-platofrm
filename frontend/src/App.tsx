@@ -1,5 +1,7 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
+import { bindAuthRedirectToLogin, installAxiosSessionInterceptor } from './auth/axiosSession';
 import Login from './pages/Login';
 import Features from './pages/Features';
 import Users from './pages/Users';
@@ -10,11 +12,25 @@ import PlatformSettings from './pages/PlatformSettings';
 import LlmPromptDebug from './pages/LlmPromptDebug';
 import CursorSdkDebug from './pages/CursorSdkDebug';
 
+function AppAuthSessionSetup() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    installAxiosSessionInterceptor();
+  }, []);
+  useEffect(() => {
+    bindAuthRedirectToLogin(() => {
+      navigate('/login', { replace: true, state: { sessionExpired: true } });
+    });
+  }, [navigate]);
+  return null;
+}
+
 function App() {
   return (
     <>
       <Toaster position="top-center" />
       <BrowserRouter>
+        <AppAuthSessionSetup />
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/" element={<Navigate to="/dashboard" replace />} />

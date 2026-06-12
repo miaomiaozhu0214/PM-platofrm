@@ -805,7 +805,7 @@ export async function compareDocumentsWithCursor(params: CompareDocumentsParams)
 // Step 4: 功能变更提取
 // ─────────────────────────────────────────────────────────────────────────────
 
-interface RawFeatureCandidate {
+export interface RawFeatureCandidate {
   path?: string[]
   nodeType?: string
   changeType?: string
@@ -815,7 +815,7 @@ interface RawFeatureCandidate {
   evidence?: string
 }
 
-interface NormalizedFeatureCandidate {
+export interface NormalizedFeatureCandidate {
   id: string
   path: string[]
   nodeType: 'module' | 'feature'
@@ -827,7 +827,7 @@ interface NormalizedFeatureCandidate {
   chunkIndex: number
 }
 
-interface RawExtractChange {
+export interface RawExtractChange {
   path: string[]
   nodeType: string
   changeType: string
@@ -835,7 +835,7 @@ interface RawExtractChange {
   description: string
 }
 
-function toFeatureChanges(rawChanges: RawExtractChange[] = []): FeatureChangeDto[] {
+export function toFeatureChanges(rawChanges: RawExtractChange[] = []): FeatureChangeDto[] {
   return rawChanges.map((c) => ({
     path: c.path,
     nodeType: (c.nodeType as 'module' | 'feature') ?? 'feature',
@@ -849,7 +849,7 @@ function cleanShortText(text: string | undefined, maxChars: number): string {
   return (text || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, maxChars)
 }
 
-function toFeatureCandidates(
+export function toFeatureCandidates(
   rawCandidates: RawFeatureCandidate[] = [],
   chunkIndex: number,
   maxCandidates: number,
@@ -889,7 +889,7 @@ function toFeatureCandidates(
   return out
 }
 
-function buildCompactCandidateJson(candidates: NormalizedFeatureCandidate[], maxCandidates: number): string {
+export function buildCompactCandidateJson(candidates: NormalizedFeatureCandidate[], maxCandidates: number): string {
   return JSON.stringify(
     candidates.slice(0, maxCandidates).map((c) => ({
       id: c.id,
@@ -904,7 +904,7 @@ function buildCompactCandidateJson(candidates: NormalizedFeatureCandidate[], max
   )
 }
 
-function candidatesToFallbackChanges(candidates: NormalizedFeatureCandidate[]): FeatureChangeDto[] {
+export function candidatesToFallbackChanges(candidates: NormalizedFeatureCandidate[]): FeatureChangeDto[] {
   return dedupeChanges(
     candidates.map((c) => ({
       path: c.path.length > 0 ? c.path : [c.name],
@@ -957,14 +957,11 @@ function splitContentChunks(content: string, maxChars: number): string[] {
   return chunks
 }
 
-export async function extractFeatureChanges(
+export function buildFeatureExtractionContext(
   mergedContent: string,
   featureTreeSummary: string,
   coveredFeatures: string[] = [],
-  session?: LlmSessionOptions,
-): Promise<ExtractResult> {
-  const candidateSystemPrompt = await getPromptTemplateContent('feature.extract.candidate.system')
-  const mergeSystemPrompt = await getPromptTemplateContent('feature.extract.merge.system')
+) {
   const structure = buildStructureIndex(mergedContent)
   const coveredText =
     coveredFeatures.length > 0
@@ -990,63 +987,140 @@ export async function extractFeatureChanges(
     ? splitContentChunks(mergedContent, chunkChars)
     : [mergedContent.slice(0, MAX_CHARS_SINGLE)]
 
+  return {
+    chunks,
+    coveredText,
+    featureTreeText,
+    structureText,
+    chunkDelayMs,
+    chunkRetryAttempts,
+    chunkRetryBaseDelayMs,
+    maxCandidatesPerChunk,
+    maxMergeCandidates,
+  }
+}
+
+export function buildFeatureCandidateUserContent(input: {
+  chunk: string
+  chunkIndex: number
+  chunkCount: number
+  coveredText: string
+  structureText: string
+  featureTreeText: string
+  maxCandidatesPerChunk: number
+}) {
+  const isChunked = input.chunkCount > 1
+  const chunkHeader = isChunked
+    ? `【分块说明】当前为第 ${input.chunkIndex}/${input.chunkCount} 个文档分块。请只抽取本分块正文中能直接支撑的候选事实，不要猜测其他分块内容。本分块最多输出 ${input.maxCandidatesPerChunk} 条候选。`
+    : `【分块说明】当前文档未分块。请抽取候选事实，最多输出 ${input.maxCandidatesPerChunk} 条候选。`
+  const featureTreePrompt = input.featureTreeText.trim()
+    ? input.featureTreeText
+    : '（当前功能树为空，本次通常为基线建库，请从文档中抽取稳定的模块和功能节点）'
+  const structureForChunk = isChunked
+    ? input.structureText.slice(0, 12_000)
+    : input.structureText
+
+  return [
+    chunkHeader,
+    `\n\n【本次变更涉及的功能范围】\n${input.coveredText}`,
+    `\n\n【文档结构索引】\n${structureForChunk}`,
+    `\n\n【合并后的新版基线文档${isChunked ? `分块 ${input.chunkIndex}/${input.chunkCount}` : ''}】\n${input.chunk}`,
+    `\n\n【当前功能树结构】\n${featureTreePrompt}`,
+  ].join('')
+}
+
+export function buildFeatureMergeUserContent(input: {
+  candidates: NormalizedFeatureCandidate[]
+  coveredText: string
+  featureTreeText: string
+  structureText: string
+  maxMergeCandidates: number
+}) {
+  const mergeCandidates = input.candidates.slice(0, input.maxMergeCandidates)
+  const compactCandidateJson = buildCompactCandidateJson(mergeCandidates, input.maxMergeCandidates)
+  const mergeContent = [
+    `【本次变更涉及的功能范围】\n${input.coveredText}`,
+    `\n\n【当前功能树结构】\n${input.featureTreeText.trim() ? input.featureTreeText : '（当前功能树为空）'}`,
+    `\n\n【文档结构索引】\n${input.structureText.slice(0, 12_000)}`,
+    `\n\n【候选功能事实列表】\n字段说明：id=候选ID，p=建议路径，nt=节点类型，t=变更类型，n=名称，a=来源锚点，s=摘要，e=证据摘录。\n${compactCandidateJson}`,
+  ].join('')
+  return { mergeCandidates, compactCandidateJson, mergeContent }
+}
+
+export async function extractFeatureCandidates(
+  mergedContent: string,
+  featureTreeSummary: string,
+  coveredFeatures: string[] = [],
+  session?: LlmSessionOptions,
+) {
+  const candidateSystemPrompt = await getPromptTemplateContent('feature.extract.candidate.system')
+  const context = buildFeatureExtractionContext(mergedContent, featureTreeSummary, coveredFeatures)
   const allCandidates: NormalizedFeatureCandidate[] = []
-  const isChunked = chunks.length > 1
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i]
-    const chunkHeader = isChunked
-      ? `【分块说明】当前为第 ${i + 1}/${chunks.length} 个文档分块。请只抽取本分块正文中能直接支撑的候选事实，不要猜测其他分块内容。本分块最多输出 ${maxCandidatesPerChunk} 条候选。`
-      : `【分块说明】当前文档未分块。请抽取候选事实，最多输出 ${maxCandidatesPerChunk} 条候选。`
-    const featureTreePrompt = featureTreeText.trim()
-      ? featureTreeText
-      : '（当前功能树为空，本次通常为基线建库，请从文档中抽取稳定的模块和功能节点）'
-    const structureForChunk = isChunked
-      ? structureText.slice(0, 12_000)
-      : structureText
+  const isChunked = context.chunks.length > 1
+
+  for (let i = 0; i < context.chunks.length; i++) {
+    const chunk = context.chunks[i]
     const raw = await callKimiJsonWithRetry<{ candidates: RawFeatureCandidate[] }>(
       candidateSystemPrompt,
-      [
-        chunkHeader,
-        `\n\n【本次变更涉及的功能范围】\n${coveredText}`,
-        `\n\n【文档结构索引】\n${structureForChunk}`,
-        `\n\n【合并后的新版基线文档${isChunked ? `分块 ${i + 1}/${chunks.length}` : ''}】\n${chunk}`,
-        `\n\n【当前功能树结构】\n${featureTreePrompt}`,
-      ].join(''),
+      buildFeatureCandidateUserContent({
+        chunk,
+        chunkIndex: i + 1,
+        chunkCount: context.chunks.length,
+        coveredText: context.coveredText,
+        structureText: context.structureText,
+        featureTreeText: context.featureTreeText,
+        maxCandidatesPerChunk: context.maxCandidatesPerChunk,
+      }),
       isChunked ? `Step4a-候选提取-分块${i + 1}` : 'Step4a-候选提取',
       0.1,
-      isChunked ? { chunkIndex: i + 1, chunkCount: chunks.length, chunkChars: chunk.length } : undefined,
-      isChunked ? chunkRetryAttempts : 2,
-      chunkRetryBaseDelayMs,
+      isChunked ? { chunkIndex: i + 1, chunkCount: context.chunks.length, chunkChars: chunk.length } : undefined,
+      isChunked ? context.chunkRetryAttempts : 2,
+      context.chunkRetryBaseDelayMs,
       session,
     )
-    const candidates = toFeatureCandidates(raw.candidates, i + 1, maxCandidatesPerChunk)
+    const candidates = toFeatureCandidates(raw.candidates, i + 1, context.maxCandidatesPerChunk)
     allCandidates.push(...candidates)
     logger.info(
       `[KimiDiag] Step4 candidates ${JSON.stringify({
         chunkIndex: i + 1,
-        chunkCount: chunks.length,
+        chunkCount: context.chunks.length,
         candidateCount: candidates.length,
         totalCandidateCount: allCandidates.length,
       })}`,
     )
-    if (isChunked && i < chunks.length - 1) {
-      await sleep(chunkDelayMs)
+    if (isChunked && i < context.chunks.length - 1) {
+      await sleep(context.chunkDelayMs)
     }
   }
 
-  if (allCandidates.length === 0) {
+  return {
+    candidates: allCandidates,
+    chunkCount: context.chunks.length,
+    coveredFeatures,
+  }
+}
+
+export async function mergeFeatureCandidates(
+  candidates: NormalizedFeatureCandidate[],
+  sourceContent: string,
+  featureTreeSummary: string,
+  coveredFeatures: string[] = [],
+  session?: LlmSessionOptions,
+): Promise<ExtractResult> {
+  if (candidates.length === 0) {
     logger.info('[KimiDiag] Step4 no candidates extracted')
     return { changes: [] }
   }
 
-  const mergeCandidates = allCandidates.slice(0, maxMergeCandidates)
-  const compactCandidateJson = buildCompactCandidateJson(mergeCandidates, maxMergeCandidates)
-  const mergeContent = [
-    `【本次变更涉及的功能范围】\n${coveredText}`,
-    `\n\n【当前功能树结构】\n${featureTreeText.trim() ? featureTreeText : '（当前功能树为空）'}`,
-    `\n\n【文档结构索引】\n${structureText.slice(0, 12_000)}`,
-    `\n\n【候选功能事实列表】\n字段说明：id=候选ID，p=建议路径，nt=节点类型，t=变更类型，n=名称，a=来源锚点，s=摘要，e=证据摘录。\n${compactCandidateJson}`,
-  ].join('')
+  const mergeSystemPrompt = await getPromptTemplateContent('feature.extract.merge.system')
+  const context = buildFeatureExtractionContext(sourceContent, featureTreeSummary, coveredFeatures)
+  const { mergeCandidates, compactCandidateJson, mergeContent } = buildFeatureMergeUserContent({
+    candidates,
+    coveredText: context.coveredText,
+    featureTreeText: context.featureTreeText,
+    structureText: context.structureText,
+    maxMergeCandidates: context.maxMergeCandidates,
+  })
 
   try {
     const merged = await callKimiJsonWithRetry<{ changes: RawExtractChange[] }>(
@@ -1055,8 +1129,7 @@ export async function extractFeatureChanges(
       'Step4b-全局归并',
       0.1,
       {
-        chunkCount: chunks.length,
-        candidateCount: allCandidates.length,
+        candidateCount: candidates.length,
         usedCandidateCount: mergeCandidates.length,
         candidateChars: compactCandidateJson.length,
       },
@@ -1070,12 +1143,21 @@ export async function extractFeatureChanges(
     logger.warn(
       `[KimiDiag] Step4 merge failed, fallback to local candidate conversion ${JSON.stringify({
         reason: String(err).slice(0, 300),
-        candidateCount: allCandidates.length,
+        candidateCount: candidates.length,
       })}`,
     )
     return { changes: candidatesToFallbackChanges(mergeCandidates) }
   }
+}
 
+export async function extractFeatureChanges(
+  mergedContent: string,
+  featureTreeSummary: string,
+  coveredFeatures: string[] = [],
+  session?: LlmSessionOptions,
+): Promise<ExtractResult> {
+  const { candidates } = await extractFeatureCandidates(mergedContent, featureTreeSummary, coveredFeatures, session)
+  return mergeFeatureCandidates(candidates, mergedContent, featureTreeSummary, coveredFeatures, session)
 }
 
 

@@ -14,6 +14,7 @@
 
 - 2026-05-11：更新 `API_DOCS_v1.2.md`（版本见文件头，与 `src/index.ts` 路由及文档工作台等能力对齐）；`API_DOCS.md` 增加指向完整版的说明；本文件「项目总览」补充 `API_DOCS_v1.2.md` 条目说明。
 - 2026-05-11（增补）：`API_DOCS_v1.2.md` 增加「§0 全局约定」、扩充 §8 错误与 `code`、§7 WebSocket 鉴权现状说明；文末版本信息与 v1.3 对齐。
+- 2026-05-13：`Feture_spec.md` 重命名为 `Feature_spec.md`，需求说明结构规范化。
 
 ## 1. 项目总览
 - `.cursor/rules/text-and-index-maintenance.mdc`：Cursor 规则；约定用户可见文案修改前先全量检索并确认替换范围，任务收尾时按「索引维护约定」同步更新本文件。
@@ -39,7 +40,7 @@
 - `src/routes/auth.ts`：登录、用户身份、权限相关接口。
 - `src/routes/users.ts`：用户管理接口，主要供管理员使用。
 - `src/routes/productLines.ts`：产品线创建、编辑、查询、基线内容和成员管理。
-- `src/routes/documents.ts`：文档上传、列表、详情、下载、删除、预处理与 AI 启动接口。
+- `src/routes/documents.ts`：文档上传、列表、详情、下载、删除、预处理、AI 启动与工作台分步接口。
 - `src/routes/features.ts`：功能点维护、查询与编辑。
 - `src/routes/conflicts.ts`：冲突工单、冲突项与处理相关接口。
 - `src/routes/aiTasks.ts`：AI 任务状态查询、步骤重试与恢复。
@@ -47,7 +48,7 @@
 - `src/routes/chatSessions.ts`：问答会话、消息上下文管理。
 - `src/routes/dashboard.ts`：首页仪表盘统计接口。
 - `src/routes/platformSettings.ts`：基础配置相关 API（提示词、模型参数等）。
-- `src/routes/llmPromptDebugLogs.ts`：LLM 调试日志查看与查询接口。
+- `src/routes/llmPromptDebugLogs.ts`：LLM 提示词日志查看与查询接口。
 - `src/routes/cursorSdkTest.ts`：Cursor SDK 调试/测试接口。
 - `src/routes/featureLibraryAi.ts`：功能库 AI 处理相关接口。
 
@@ -60,8 +61,8 @@
 - `src/services/sessionEngine.service.ts`：会话引擎与消息拼接逻辑。
 - `src/services/promptTemplates.service.ts`：Prompt 模板管理。
 - `src/services/platformSettings.service.ts`：平台参数读取、缓存与写回。
-- `src/services/llmPromptDebugLog.service.ts`：LLM 调试日志服务。
-- `src/services/kimi.service.ts`：Kimi/模型调用封装，包含解析、比对、抽取、文件相关方法。
+- `src/services/llmPromptDebugLog.service.ts`：LLM 提示词日志服务。
+- `src/services/kimi.service.ts`：Kimi/模型调用封装，包含解析、比对、Step4a 候选提取、Step4b 全局归并、文件相关方法。
 - `src/services/cursorSdkTest.service.ts`：Cursor SDK 测试逻辑。
 - `src/services/knowledge.service.ts`：知识抽取、知识快照、差异输入生成等逻辑。
 - `src/services/documentPreprocess.service.ts`：上传文档预处理，负责 Markdown 转换与图片提取保存。
@@ -73,7 +74,7 @@
 - `src/utils/documentParser.ts`：文档解析、切块、HTML/富文本重建等工具。
 - `src/utils/logger.ts`：统一日志工具。
 - `src/utils/wsEvents.ts`：WebSocket 事件封装或常量。
-- `src/utils/errors.ts`：应用错误类型与错误处理工具。
+- `src/utils/errors.ts`：应用错误类型与错误处理工具；未处理异常会返回原始错误原因，避免只暴露笼统错误文案。
 - `src/utils/documentParser.ts.bak2`：文档解析脚本备份文件，通常是历史保留。
 
 ### 2.6 中间件与类型
@@ -83,6 +84,7 @@
 ## 3. 数据库与模型 `prisma/`
 - `prisma/schema.prisma`：数据库模型、枚举、关系与映射定义。
 - `prisma/migrations/`：数据库迁移历史目录。
+- `prisma/migrations/20260517003000_add_app_product_line_platforms/migration.sql`：新增产品线涉及平台枚举值（云租APP、链信APP）的数据库迁移。
 - `prisma/seed.ts`：初始化种子脚本。
 
 ## 4. 后端辅助脚本 `backend/`
@@ -103,6 +105,7 @@
 ### 5.1 入口与基础配置
 - `frontend/src/main.tsx`：React 入口。
 - `frontend/src/App.tsx`：路由入口与页面挂载。
+- `frontend/src/utils/errorMessage.ts`：前端统一错误信息提取工具，优先展示后端 `message`、`error`、`rawError` 或原始异常。
 - `frontend/index.html`：Vite HTML 入口。
 - `frontend/vite.config.ts`：Vite 配置。
 - `frontend/eslint.config.js`：前端 lint 配置。
@@ -114,10 +117,10 @@
 - `frontend/src/pages/Dashboard/`：首页看板。
 - `frontend/src/pages/ProductLines/`：产品线管理（独立路由 `/product-lines` 重定向至基础配置页 `?tab=product-lines`；面板组件 `ProductLinesPanel.tsx` 亦嵌入该页 tab）。
 - `frontend/src/pages/Features/`：功能点管理页。
-- `frontend/src/pages/Iterations/`：迭代管理页，文档上传、预处理、Markdown 预览、AI 处理入口。
+- `frontend/src/pages/Iterations/`：迭代管理页，文档上传、预处理、Markdown 预览、AI 处理入口与 4a/4b 工作台。
 - `frontend/src/pages/Conflicts/`：冲突处理页。
 - `frontend/src/pages/Users/`：用户管理页。
-- `frontend/src/pages/PlatformSettings/`：平台参数页。
+- `frontend/src/pages/PlatformSettings/`：基础配置页。
 - `frontend/src/pages/LlmPromptDebug/`：LLM 提示词日志页（路由 `/llm-prompt-debug`）。
 - `frontend/src/pages/CursorSdkDebug/`：Cursor SDK 调试页。
 
@@ -141,6 +144,7 @@
 - `frontend/src/components/**/**/*.module.scss`：组件级模块化样式。
 
 ### 5.6 前端其他文件
+- `frontend/src/auth/axiosSession.ts`：Axios 全局响应拦截；401（非登录接口）时清理本地 token、toast 提示并跳转登录页，与 `App.tsx` 中路由内绑定的跳转逻辑配合。
 - `frontend/public/favicon.svg`：站点图标。
 - `frontend/public/icons.svg`：公共图标资源。
 - `frontend/test-api.js`：前端联调接口测试脚本。
@@ -162,6 +166,8 @@
 - 这一目录通常是 UI 设计稿落地参考，可用于还原或比对页面样式。
 
 ## 8. 文档与测试材料
+- `docs/requirements-governance-roadmap.md`：历史需求文档治理澄清答复、云租 P0/P1 验收标准、混合真相源数据模型与 UI 建议、迭代导入脚本与平台产品化对齐说明。
+- `Feature_spec.md`：基线生成与知识快照素材来源的产品功能说明（与当前实现行为对齐）。
 - `API_DOCS.md`：接口说明与示例。
 - `测试用例.md`：功能测试用例。
 - `测试报告.md`：测试结果记录。

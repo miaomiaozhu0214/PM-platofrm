@@ -48,10 +48,12 @@ enum ProductLineType {
 enum ProductLinePlatform {
   yunlian_front     // 云链前台
   yunzu_front       // 云租前台
+  yunzu_app         // 云租APP
   middle_platform   // 中台
   yunlian_back      // 云链后台
   yunzu_back        // 云租后台
   lianxin           // 链信
+  lianxin_app       // 链信APP
 }
 
 model ProductLine {
@@ -76,8 +78,34 @@ model ProductLine {
   knowledgeFacts  KnowledgeFact[]
   knowledgeStates CurrentKnowledgeState[]
   changeProposals ChangeProposal[]
+  overviewSections ProductLineOverviewSection[]
 
   @@map("product_lines")
+}
+
+// ─── 产品线总览（第 1～3 章等公共说明，与平台功能树分离展示）────────────────
+
+enum ProductLineOverviewGroup {
+  project_overview // 项目概述
+  glossary         // 术语与功能清单
+  business_flow    // 业务流程
+}
+
+model ProductLineOverviewSection {
+  id              String                   @id @default(uuid())
+  productLineId   String                   @map("product_line_id")
+  group           ProductLineOverviewGroup
+  title           String                   @db.VarChar(200)
+  content         String                   @db.Text
+  order           Int                      @default(0)
+  sourceFeatureId String?                  @map("source_feature_id")
+  createdAt       DateTime                 @default(now()) @map("created_at")
+  updatedAt       DateTime                 @updatedAt @map("updated_at")
+
+  productLine ProductLine @relation(fields: [productLineId], references: [id], onDelete: Cascade)
+
+  @@index([productLineId, group, order])
+  @@map("product_line_overview_sections")
 }
 
 // ─── 用户-产品线关联 ────────────────────────────────────────────────────────
